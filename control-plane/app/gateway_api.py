@@ -477,101 +477,86 @@ def gateway_me(request: Request):
     with db_connect() as conn:
         return resolve_connector_identity(conn, request)
 
-def ensure_comfyui_cpu_workload(conn, identity):
-    """Create or return the user's ComfyUI CPU preparation workload."""
+def comfyui_lock(conn, user_id):
+    # Session lock survives commit while the host agent starts/stops Docker.
+    # Closing the connection releases it, including on exceptions.
+    with conn.cursor() as cur:
+        cur.execute("SELECT pg_advisory_lock(hashtextextended(%s, 0))",
+                    (f"comfyui:{user_id}",))
 
+
+def ensure_comfyui_workload(conn, identity):
     user_id = identity["user"]["id"]
     connector_id = identity["connector"]["id"]
-
     with conn.cursor() as cur:
-        # Exactly one enabled compute host is supported in this first version.
-        cur.execute(
-            "SELECT id FROM hosts WHERE enabled = true ORDER BY id"
-        )
+        cur.execute("""
+            SELECT id, gpu_count FROM reservations WHERE user_id=%s
+              AND status IN ('scheduled','active')
+              AND starts_at<=clock_timestamp() AND ends_at>clock_timestamp()
+            ORDER BY gpu_count DESC, ends_at, id LIMIT 1
+        """, (user_id,))
+        reservation = cur.fetchone()
+        reservation_id, count = reservation if reservation else (None, 0)
+        profile_name = {0: "cpu-prep", 1: "gpu-1", 2: "gpu-2"}.get(count)
+        if profile_name is None or (reservation and count == 0):
+            raise HTTPException(409, detail="Unsupported GPU reservation")
+        mode = "gpu" if count else "preparation"
+        cur.execute("SELECT id FROM hosts WHERE enabled = true ORDER BY id")
         hosts = cur.fetchall()
-
         if len(hosts) != 1:
-            raise HTTPException(
-                status_code=503,
-                detail="ComfyUI requires exactly one enabled compute host",
-            )
-
+            raise HTTPException(503, detail="ComfyUI requires exactly one enabled compute host")
         host_id = hosts[0][0]
-
-        cur.execute(
-            """
-            SELECT ap.id
-            FROM application_profiles ap
-            JOIN applications a ON a.id = ap.application_id
-            WHERE a.code = 'comfyui'
-              AND a.enabled = true
-              AND ap.name = 'cpu-prep'
-              AND ap.enabled = true
-              AND ap.requires_reservation = false
-              AND ap.gpu_min = 0
-              AND ap.gpu_max = 0
-            """
-        )
+        cur.execute("""
+            SELECT ap.id FROM application_profiles ap
+            JOIN applications a ON a.id=ap.application_id
+            WHERE a.code='comfyui' AND a.enabled AND ap.enabled
+              AND ap.name=%s AND ap.requires_reservation=%s
+              AND ap.gpu_min=%s AND ap.gpu_max=%s
+        """, (profile_name, bool(count), count, count))
         profile = cur.fetchone()
-
         if not profile:
-            raise HTTPException(
-                status_code=409,
-                detail="ComfyUI CPU preparation profile is not enabled",
-            )
-
-        profile_id = profile[0]
-
-        # Serialize creation across all ComfyUI profiles for this user.
-        cur.execute(
-            """
-            SELECT pg_advisory_xact_lock(
-                hashtextextended(%s, 0)
-            )
-            """,
-            (f"comfyui:{user_id}",),
-        )
-
-        cur.execute(
-            """
-            SELECT w.id, w.application_profile_id, w.host_id, w.connector_id
-            FROM workloads w
-            JOIN application_profiles p ON p.id = w.application_profile_id
-            JOIN applications a ON a.id = p.application_id
-            WHERE w.user_id = %s AND a.code = 'comfyui'
-            FOR UPDATE OF w
-            """,
-            (user_id,),
-        )
+            raise HTTPException(409, detail="ComfyUI profile is not enabled")
+        cur.execute("""
+            SELECT w.id, w.application_profile_id, w.host_id, w.connector_id,
+                   w.reservation_id, w.status
+            FROM workloads w JOIN application_profiles p ON p.id=w.application_profile_id
+            JOIN applications a ON a.id=p.application_id
+            WHERE w.user_id=%s AND a.code='comfyui'
+        """, (user_id,))
         rows = cur.fetchall()
-        if len(rows) > 1:
+        if len(rows)>1:
             raise HTTPException(409, detail="Multiple ComfyUI workloads configured")
         if rows:
-            workload_id, current_profile, current_host, current_connector = rows[0]
-            if current_host != host_id or current_connector != connector_id:
+            wid, old_profile, old_host, old_connector, old_reservation, status = rows[0]
+            if (old_host, old_connector)!=(host_id, connector_id):
                 raise HTTPException(409, detail="ComfyUI assigned to another host or connector")
-            if current_profile != profile_id:
-                raise HTTPException(409, detail="ComfyUI has another profile; profile switching is not enabled yet")
-            return workload_id
+            actual = salamander_agent_call("workload_status", wid)
+            if actual.get("status")=="running":
+                if (old_profile, old_reservation)==(profile[0], reservation_id):
+                    return wid, profile_name
+                raise HTTPException(409, detail="Stop ComfyUI before changing profile")
+            if actual.get("status")!="stopped":
+                raise HTTPException(409, detail="Unexpected ComfyUI state")
+            # Agent removes any old container and releases allocations first.
+            salamander_agent_call("workload_stop", wid)
+            cur.execute("""
+                UPDATE workloads SET application_profile_id=%s, reservation_id=%s,
+                    mode=%s, status='stopped', container_name=NULL,
+                    last_error=NULL, updated_at=now()
+                WHERE id=%s AND status='stopped' AND NOT EXISTS
+                    (SELECT 1 FROM workload_gpus WHERE workload_id=%s)
+                RETURNING id
+            """, (profile[0], reservation_id, mode, wid, wid))
+            if not cur.fetchone():
+                raise HTTPException(409, detail="ComfyUI is not safely stopped")
+            return wid, profile_name
+        cur.execute("""
+            INSERT INTO workloads (user_id, host_id, application_profile_id,
+                connector_id, reservation_id, mode, status)
+            VALUES (%s,%s,%s,%s,%s,%s,'pending') RETURNING id
+        """, (user_id, host_id, profile[0], connector_id, reservation_id, mode))
+        return cur.fetchone()[0], profile_name
 
-        cur.execute(
-            """
-            INSERT INTO workloads (
-                user_id,
-                host_id,
-                application_profile_id,
-                connector_id,
-                reservation_id,
-                mode,
-                status
-            )
-            VALUES (%s, %s, %s, %s, NULL, 'preparation', 'pending')
-            RETURNING id
-            """,
-            (user_id, host_id, profile_id, connector_id),
-        )
-
-        return cur.fetchone()[0]
 
 # User file manager: the browser never supplies a workload/user ID. The
 # connector identity is authenticated, then the associated workload is
@@ -660,38 +645,19 @@ def gateway_salamander_stop(request: Request):
     return {"registered": True, "status": result.get("status"),
             "url": salamander_url(identity)}
 
-# ComfyUI CPU preparation workload.
-
-def comfyui_workload_for(request: Request):
-    require_connector_auth(request)
-
-    with db_connect() as conn:
-        identity = resolve_connector_identity(conn, request)
-
-        with conn.cursor() as cur:
-            cur.execute(
-                """
-                SELECT w.id
-                FROM workloads w
-                JOIN application_profiles p
-                  ON p.id = w.application_profile_id
-                JOIN applications a
-                  ON a.id = p.application_id
-                WHERE w.user_id = %s
-                  AND w.connector_id = %s
-                  AND a.code = 'comfyui'
-                """,
-                (identity["user"]["id"], identity["connector"]["id"]),
-            )
-            rows = cur.fetchall()
-
-    if len(rows) > 1:
-        raise HTTPException(
-            status_code=409,
-            detail="Multiple ComfyUI workloads configured",
-        )
-
-    return identity, (rows[0][0] if rows else None)
+# One ComfyUI workload per user, with a reservation-derived runtime profile.
+def comfyui_workload_for(conn, identity):
+    with conn.cursor() as cur:
+        cur.execute("""
+            SELECT w.id, p.name FROM workloads w
+            JOIN application_profiles p ON p.id=w.application_profile_id
+            JOIN applications a ON a.id=p.application_id
+            WHERE w.user_id=%s AND w.connector_id=%s AND a.code='comfyui'
+        """, (identity["user"]["id"], identity["connector"]["id"]))
+        rows=cur.fetchall()
+    if len(rows)>1:
+        raise HTTPException(409, detail="Multiple ComfyUI workloads configured")
+    return rows[0] if rows else (None, None)
 
 
 def comfyui_url(identity):
@@ -701,58 +667,38 @@ def comfyui_url(identity):
 
 @app.get("/v1/comfyui")
 def gateway_comfyui_status(request: Request):
-    identity, workload_id = comfyui_workload_for(request)
-
-    if workload_id is None:
-        return {
-            "registered": False,
-            "status": "unavailable",
-            "url": None,
-        }
-
-    result = salamander_agent_call("workload_status", workload_id)
-
-    if result.get("status") not in ("running", "stopped"):
-        raise HTTPException(503, detail="Unexpected ComfyUI state")
-
-    return {
-        "registered": True,
-        "status": result["status"],
-        "ready": result.get("ready") is True,
-        "url": comfyui_url(identity),
-    }
+    require_connector_auth(request)
+    with db_connect() as conn:
+        identity = resolve_connector_identity(conn, request)
+        wid, profile = comfyui_workload_for(conn, identity)
+        result = salamander_agent_call("workload_status", wid) if wid else {"status":"unavailable"}
+    return {"registered": wid is not None, "status": result["status"],
+            "ready": result.get("ready") is True, "profile": profile,
+            "url": comfyui_url(identity)}
 
 
 @app.post("/v1/comfyui/start")
 def gateway_comfyui_start(request: Request):
     require_connector_auth(request)
-
     with db_connect() as conn:
         identity = resolve_connector_identity(conn, request)
-        workload_id = ensure_comfyui_cpu_workload(conn, identity)
+        comfyui_lock(conn, identity["user"]["id"])
+        wid, profile = ensure_comfyui_workload(conn, identity)
         conn.commit()
-
-    result = salamander_agent_call("workload_start", workload_id)
-
-    return {
-        "registered": True,
-        "status": result.get("status"),
-        "ready": False,
-        "url": comfyui_url(identity),
-    }
+        result = salamander_agent_call("workload_start", wid)
+    return {"registered": True, "status": result["status"], "ready": False,
+            "profile": profile, "url": comfyui_url(identity)}
 
 
 @app.post("/v1/comfyui/stop")
 def gateway_comfyui_stop(request: Request):
-    identity, workload_id = comfyui_workload_for(request)
-
-    if workload_id is None:
-        raise HTTPException(404, detail="ComfyUI workload not registered")
-
-    result = salamander_agent_call("workload_stop", workload_id)
-
-    return {
-        "registered": True,
-        "status": result.get("status"),
-        "url": comfyui_url(identity),
-    }
+    require_connector_auth(request)
+    with db_connect() as conn:
+        identity = resolve_connector_identity(conn, request)
+        comfyui_lock(conn, identity["user"]["id"])
+        wid, profile = comfyui_workload_for(conn, identity)
+        if wid is None:
+            raise HTTPException(404, detail="ComfyUI workload not registered")
+        result = salamander_agent_call("workload_stop", wid)
+    return {"registered": True, "status": result["status"], "profile": profile,
+            "url": comfyui_url(identity)}

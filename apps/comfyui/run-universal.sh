@@ -3,6 +3,17 @@ set -eu
 
 cd /opt/ComfyUI
 
+mkdir -p /workspace/custom_nodes
+
+if [ ! -x /workspace/.venv/bin/python ]; then
+    echo "Creating personal Python environment"
+    python -m venv --system-site-packages /workspace/.venv
+fi
+
+export VIRTUAL_ENV=/workspace/.venv
+export PATH="$VIRTUAL_ENV/bin:$PATH"
+
+
 case "${COMFYUI_MODE:-cpu}" in
     cpu)
         echo "ComfyUI: CPU mode"
@@ -20,6 +31,8 @@ case "${COMFYUI_MODE:-cpu}" in
 esac
 
 exec python main.py "$@" \
+    --enable-manager \
+    --base-directory /workspace \
     --listen 127.0.0.1 \
     --port 8188 \
     --models-directory /models/user \

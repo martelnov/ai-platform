@@ -672,6 +672,10 @@ function updateComfyUI(data) {
         : running ? (ready ? 'Připraveno' : 'Spouštění ComfyUI…')
         : data.status === 'stopped' ? 'Vypnuto'
         : 'Stav: ' + data.status;
+    if (running) {
+        const mode = {'cpu-prep': 'CPU', 'gpu-1': '1 GPU', 'gpu-2': '2 GPU'}[data.profile];
+        if (mode) comfyuiStatus.textContent += ' (' + mode + ')';
+    }
 }
 
 async function refreshComfyUI() {
@@ -1178,13 +1182,15 @@ function gpuRenderMine(reservations) {
         info.append(gpuElement('small', '', reservation.gpu_count + ' GPU · ' + status));
         row.append(info);
         const id = Number(reservation.id);
-        if (reservation.status === 'scheduled' && from.getTime() > Date.now() &&
-            Number.isSafeInteger(id) && id > 0) {
-            const cancel = gpuElement('button', '', 'Zrušit');
+        const now = Date.now();
+        const ongoing = from.getTime() <= now;
+        if (['scheduled', 'active'].includes(reservation.status) &&
+            to.getTime() > now && Number.isSafeInteger(id) && id > 0) {
+            const cancel = gpuElement('button', '', ongoing ? 'Ukončit' : 'Zrušit');
             cancel.type = 'button';
-            cancel.setAttribute('aria-label', 'Zrušit rezervaci od ' +
+            cancel.setAttribute('aria-label', (ongoing ? 'Ukončit rezervaci od ' : 'Zrušit rezervaci od ') +
                 gpuDateTimeFormat.format(from));
-            cancel.addEventListener('click', () => gpuCancel(id, cancel));
+            cancel.addEventListener('click', () => gpuCancel(id, cancel, ongoing));
             row.append(cancel);
         }
         gpuMine.append(row);
@@ -1210,10 +1216,10 @@ async function gpuLoadMine() {
     }
 }
 
-async function gpuCancel(id, button) {
-    if (!window.confirm('Opravdu zrušit tuto rezervaci GPU?')) return;
+async function gpuCancel(id, button, ongoing = false) {
+    if (!window.confirm(ongoing ? 'Opravdu ukončit rezervaci GPU a běžící GPU aplikaci?' : 'Opravdu zrušit tuto rezervaci GPU?')) return;
     button.disabled = true;
-    gpuMineMessage.textContent = 'Ruším rezervaci…';
+    gpuMineMessage.textContent = ongoing ? 'Ukončuji rezervaci…' : 'Ruším rezervaci…';
     try {
         await gpuRequest('/api/reservations/' + id, {
             method: 'DELETE', headers: {'X-AI-Platform-Action': 'reservation-cancel'},

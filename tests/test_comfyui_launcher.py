@@ -68,6 +68,20 @@ class ComfyUILauncherTests(unittest.TestCase):
         self.assertTrue(req.full_url.endswith("/v1/comfyui/start"))
         self.assertEqual(handler.respond.call_args.args[0], 200)
 
+    def test_gpu_profile_not_forwarded(self):
+        handler = self.handler('/api/comfyui/start', {
+            'X-AI-Platform-Action': 'start', 'X-AI-ComfyUI-Profile': 'gpu-2'})
+        with patch.object(launcher, 'urlopen', return_value=FakeUpstream()) as upstream:
+            handler.do_POST()
+        self.assertIsNone(upstream.call_args.args[0].get_header('X-ai-comfyui-profile'))
+
+    def test_invalid_profile_not_forwarded(self):
+        handler = self.handler('/api/comfyui/start', {
+            'X-AI-Platform-Action': 'start', 'X-AI-ComfyUI-Profile': 'arbitrary'})
+        with patch.object(launcher, 'urlopen', return_value=FakeUpstream()) as upstream:
+            handler.do_POST()
+        self.assertIsNone(upstream.call_args.args[0].get_header('X-ai-comfyui-profile'))
+
     def test_stop_uses_fixed_upstream_path(self):
         handler = self.handler(
             "/api/comfyui/stop",

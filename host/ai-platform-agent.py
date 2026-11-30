@@ -2189,7 +2189,7 @@ def comfyui_workload_start(spec):
     _, connector_id, uid, gid, _ = validated_comfyui_spec(
         spec, start=True, require_allocation=False
     )
-    roots = workload_storage_preflight(spec, validator=validated_comfyui_spec)
+    roots = workload_storage_preflight(spec, validator=lambda spec, **kwargs: validated_comfyui_spec(spec, require_allocation=False, **kwargs))
     ts_info = inspect_container(f"ai-ts-{connector_id}")
     if ts_info is None or not ts_info["State"]["Running"]:
         raise RuntimeError("Tailscale connector not running")

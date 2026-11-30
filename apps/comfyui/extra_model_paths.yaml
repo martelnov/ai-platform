@@ -15,3 +15,8 @@ common_models:
   latent_upscale_models: latent_upscale_models
   unet: unet
   ipadapter: ipadapter
+
+user_downloads:
+  base_path: /models/user
+  is_default: true
+  download_model_base: /models/user

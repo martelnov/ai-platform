@@ -227,7 +227,7 @@ def make_reservations_router(resolve_identity: Callable) -> APIRouter:
                 )
                 cur.execute(
                     """
-                    SELECT status, starts_at
+                    SELECT status, starts_at, ends_at, clock_timestamp()
                     FROM reservations
                     WHERE id = %s AND user_id = %s
                     FOR UPDATE
@@ -237,16 +237,35 @@ def make_reservations_router(resolve_identity: Callable) -> APIRouter:
                 row = cur.fetchone()
                 if row is None:
                     raise HTTPException(404, "Reservation not found")
-                if row[0] != "scheduled" or row[1] <= datetime.now(timezone.utc):
-                    raise HTTPException(409, "Only future scheduled reservations can be cancelled")
-                cur.execute(
-                    """
-                    UPDATE reservations
-                    SET status = 'cancelled', updated_at = now()
-                    WHERE id = %s
-                    """,
-                    (reservation_id,),
-                )
-        return {"id": reservation_id, "status": "cancelled"}
+
+                status, starts_at, ends_at, current_time = row
+
+                if status not in ("scheduled", "active") or ends_at <= current_time:
+                    raise HTTPException(409, "Reservation is no longer valid")
+
+                if starts_at >= current_time:
+                    cur.execute(
+                        """
+                        UPDATE reservations
+                        SET status = 'cancelled', updated_at = now()
+                        WHERE id = %s
+                        """,
+                        (reservation_id,),
+                    )
+                    status = "cancelled"
+                else:
+                    cur.execute(
+                        """
+                        UPDATE reservations
+                        SET ends_at = %s,
+                            status = 'completed',
+                            updated_at = now()
+                        WHERE id = %s
+                        """,
+                        (current_time, reservation_id),
+                    )
+                    status = "completed"
+
+        return {"id": reservation_id, "status": status}
 
     return router
