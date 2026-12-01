@@ -18,6 +18,7 @@ from psycopg.types.json import Jsonb
 from app.db import db_connect
 from app.gpu_admin import make_gpu_admin_router
 from app.cpu_admin import make_cpu_admin_router
+from app.quota_admin import parse_quota_limits, quota_form_values, quota_matches
 
 
 app = FastAPI(
@@ -1107,6 +1108,66 @@ async def retry_user_provision(
     )
 
 
+@app.post("/admin/users/{user_id}/quotas/{resource}")
+async def admin_user_quota_update(user_id: int, resource: str, request: Request):
+    form = parse_qs((await request.body()).decode("utf-8"), keep_blank_values=True)
+
+    with db_connect() as conn:
+        identity = require_admin(request, conn)
+        if resource not in ("local-data", "local-models"):
+            raise HTTPException(status_code=404, detail="Storage resource not found")
+        expected_csrf = csrf_token(identity["login"], f"user-quota:{user_id}:{resource}")
+        if not hmac.compare_digest(form.get("csrf", [""])[0], expected_csrf):
+            raise HTTPException(status_code=403, detail="Invalid CSRF token")
+        try:
+            soft, hard = parse_quota_limits(
+                form.get("soft", [""])[0].strip(),
+                form.get("hard", [""])[0].strip(),
+                form.get("unit", [""])[0],
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT enabled, provisioning_status FROM users WHERE id = %s FOR UPDATE",
+                (user_id,),
+            )
+            user = cur.fetchone()
+            if user is None:
+                raise HTTPException(status_code=404, detail="User not found")
+            if not user[0] or user[1] != "ready":
+                raise HTTPException(status_code=409, detail="User is not ready")
+            cur.execute(
+                """
+                UPDATE filesystem_quotas fq
+                SET soft_bytes = %s, hard_bytes = %s, last_error = NULL
+                FROM storage_resources sr
+                WHERE fq.storage_resource_id = sr.id
+                  AND fq.user_id = %s AND sr.name = %s AND sr.enabled = true
+                RETURNING fq.id
+                """,
+                (soft, hard, user_id, resource),
+            )
+            if cur.fetchone() is None:
+                raise HTTPException(status_code=404, detail="Quota configuration not found")
+        # The helper reads the desired limits through a separate DB connection.
+        conn.commit()
+
+    try:
+        result = host_agent_request({"op": "user_quota_apply", "user_id": user_id}, timeout=210)
+        if result.get("ok") is not True:
+            raise RuntimeError(result.get("error") or "Quota application failed")
+    except Exception:
+        logging.exception("Quota application failed for user %s", user_id)
+        raise HTTPException(
+            status_code=503,
+            detail="Quota saved but application failed. Return to Storage and retry Save.",
+        )
+
+    return RedirectResponse(url=f"/admin/users/{user_id}#storage", status_code=303)
+
+
 @app.get("/admin/users/{user_id}", response_class=HTMLResponse)
 def admin_user_detail(request: Request, user_id: int):
     with db_connect() as conn:
@@ -1206,7 +1267,8 @@ def admin_user_detail(request: Request, user_id: int):
                     fq.effective_hard_bytes,
                     fq.last_applied_at,
                     fq.last_checked_at,
-                    fq.last_error
+                    fq.last_error,
+                    sr.enabled
                 FROM filesystem_quotas fq
                 JOIN storage_resources sr
                   ON sr.id = fq.storage_resource_id
@@ -1228,6 +1290,7 @@ def admin_user_detail(request: Request, user_id: int):
                 else:
                     label = resource_name
 
+                soft_input, hard_input, quota_unit = quota_form_values(row[2], row[3])
                 storage.append({
                     "label": label,
                     "resource": resource_name,
@@ -1239,6 +1302,13 @@ def admin_user_detail(request: Request, user_id: int):
                     "last_applied_at": row[6],
                     "last_checked_at": row[7],
                     "last_error": row[8],
+                    "soft_input": soft_input,
+                    "hard_input": hard_input,
+                    "quota_unit": quota_unit,
+                    "quota_editable": bool(row[9] and user["enabled"] and user["provisioning_status"] == "ready"
+                                           and resource_name in ("local-data", "local-models")),
+                    "quota_csrf": csrf_token(identity["login"], f"user-quota:{user_id}:{resource_name}"),
+                    "quota_matches": quota_matches(row[2], row[4]) and quota_matches(row[3], row[5]),
                 })
 
             cur.execute(

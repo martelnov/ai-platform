@@ -20,6 +20,7 @@ MAX_REQUEST = 65536
 
 TAILSCALE_IMAGE = "tailscale/tailscale:v1.104.1"
 WORKLOAD_LOCK = threading.Lock()
+QUOTA_LOCK = threading.Lock()
 
 NODE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9._-]{0,63}$")
@@ -2737,28 +2738,26 @@ class AgentHandler(socketserver.StreamRequestHandler):
                 self.send(result)
                 return
 
+            if operation == "user_quota_apply":
+                user_id = request.get("user_id")
+                if type(user_id) is not int or user_id <= 0:
+                    raise ValueError("invalid user_id")
+                with QUOTA_LOCK:
+                    result = run(
+                        [WORKLOAD_HELPER, "quota-apply", str(user_id)],
+                        timeout=180,
+                    )
+                self.send({"ok": True, "output": result.stdout.strip()})
+                return
+
             if operation == "user_storage_provision":
                 user_id = request.get("user_id")
 
                 if type(user_id) is not int or user_id <= 0:
                     raise ValueError("invalid user_id")
 
-                helper = Path(__file__).with_name(
-                    "ai-platform-helper.py"
-                )
-
-                if not helper.is_file():
-                    raise RuntimeError(
-                        "AI Platform helper is not installed"
-                    )
-
                 result = run(
-                    [
-                        "python3",
-                        str(helper),
-                        "provision-user-full",
-                        str(user_id),
-                    ],
+                    [WORKLOAD_HELPER, "provision-user-full", str(user_id)],
                     timeout=180,
                 )
 

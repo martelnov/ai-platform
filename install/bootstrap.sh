@@ -295,6 +295,9 @@ install -m 0750 -o root -g root \
     "$REPO_ROOT/host/ai-platform-helper.py" \
     /usr/local/sbin/ai-platform-helper
 
+log "Creating common model directory structure"
+/usr/local/sbin/ai-platform-helper model-layout-common
+
 log "Checking filesystem quotas"
 
 quota_ok=1

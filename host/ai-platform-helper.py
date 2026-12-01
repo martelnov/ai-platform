@@ -585,6 +585,58 @@ def format_bytes(value):
     return str(value)
 
 
+MODEL_DIRECTORIES = (
+    "checkpoints", "loras", "vae", "embeddings", "controlnet",
+    "diffusion_models", "text_encoders", "clip", "clip_vision",
+    "upscale_models", "latent_upscale_models", "unet", "ipadapter",
+)
+
+
+def create_user_model_layout(models_dir, uid, gid):
+    # Run as the owner, not root: existing user-controlled paths may be symlinks.
+    subprocess.run(
+        ["mkdir", "-p", "-m", "0750", "--",
+         *(str(models_dir / name) for name in MODEL_DIRECTORIES)],
+        user=uid, group=gid, extra_groups=[], check=True,
+    )
+
+
+def create_common_model_layout(models_root):
+    check_mount(models_root)
+    common = models_root / "common"
+    if common.is_symlink() or not common.is_dir() or common.resolve() != common:
+        raise RuntimeError(f"Invalid common model directory: {common}")
+    for name in MODEL_DIRECTORIES:
+        path = common / name
+        try:
+            path.mkdir(mode=0o755)
+        except FileExistsError:
+            if path.is_symlink() or not path.is_dir():
+                raise RuntimeError(f"Invalid common model directory: {path}")
+        else:
+            path.chmod(0o755)
+
+
+def model_layout_all():
+    models_root = Path(load_config()["paths"]["models_root"])
+    create_common_model_layout(models_root)
+    ids = json.loads(psql("""
+        SELECT COALESCE(json_agg(id ORDER BY id), '[]'::json)::text
+        FROM users WHERE enabled = true AND provisioning_status = 'ready';
+    """))
+    for user_id in ids:
+        user = get_user(user_id)
+        username = user["username"]
+        uid, gid = int(user["uid"]), int(user["gid"])
+        if not USERNAME_RE.fullmatch(username) or min(uid, gid) < 1000:
+            die(f"invalid identity for user {user_id}")
+        directory = models_root / "users" / username
+        if directory.is_symlink() or not directory.is_dir() or directory.resolve() != directory:
+            die(f"invalid model directory: {directory}")
+        create_user_model_layout(directory, uid, gid)
+        print(f"Model layout ready: {username}")
+
+
 def provision_user(user_id, finalize=True):
     cfg = load_config()
 
@@ -632,6 +684,7 @@ def provision_user(user_id, finalize=True):
 
         os.chmod(data_dir, 0o700)
         os.chmod(models_dir, 0o750)
+        create_user_model_layout(models_dir, uid, gid)
 
         if finalize:
             psql(
@@ -811,6 +864,14 @@ def quota_status(user_id):
 def main():
     if os.geteuid() != 0:
         die("must be run as root")
+
+    if len(sys.argv) == 2 and sys.argv[1] == "model-layout-all":
+        model_layout_all()
+        return
+
+    if len(sys.argv) == 2 and sys.argv[1] == "model-layout-common":
+        create_common_model_layout(Path(load_config()["paths"]["models_root"]))
+        return
 
     if len(sys.argv) == 2 and sys.argv[1] == "workload-list-local":
         workload_list_local()

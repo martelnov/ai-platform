@@ -142,7 +142,7 @@
 </div>
 
 <div class="box">
-    <h3>Storage</h3>
+    <h3 id="storage">Storage</h3>
 
     {% if storage %}
     <table>
@@ -152,8 +152,10 @@
                 <th>Resource</th>
                 <th>Soft quota</th>
                 <th>Hard quota</th>
+                <th>Unit</th>
                 <th>Effective</th>
                 <th>Status</th>
+                <th>Action</th>
             </tr>
         </thead>
         <tbody>
@@ -161,8 +163,20 @@
             <tr>
                 <td>{{ item.label }}</td>
                 <td>{{ item.resource }}</td>
+                {% if item.quota_editable %}
+                <td><input form="quota-{{ loop.index }}" name="soft" type="number" min="0" step="any" required value="{{ item.soft_input }}" aria-label="{{ item.label }} soft quota"></td>
+                <td><input form="quota-{{ loop.index }}" name="hard" type="number" min="0" step="any" required value="{{ item.hard_input }}" aria-label="{{ item.label }} hard quota"></td>
+                <td>
+                    <select form="quota-{{ loop.index }}" name="unit" aria-label="{{ item.label }} quota unit">
+                        <option value="MiB"{% if item.quota_unit == 'MiB' %} selected{% endif %}>MiB</option>
+                        <option value="GiB"{% if item.quota_unit == 'GiB' %} selected{% endif %}>GiB</option>
+                    </select>
+                </td>
+                {% else %}
                 <td>{{ item.soft }}</td>
                 <td>{{ item.hard }}</td>
+                <td>—</td>
+                {% endif %}
                 <td>
                     {{ item.effective_soft }}
                     /
@@ -171,14 +185,25 @@
                 <td>
                     {% if item.last_error %}
                         ERROR: {{ item.last_error }}
+                    {% elif not item.quota_matches %}
+                        PENDING
                     {% else %}
                         OK
                     {% endif %}
+                </td>
+                <td>
+                    {% if item.quota_editable %}
+                    <form id="quota-{{ loop.index }}" method="post" action="/admin/users/{{ user.id }}/quotas/{{ item.resource }}">
+                        <input type="hidden" name="csrf" value="{{ item.quota_csrf }}">
+                        <button type="submit">Save</button>
+                    </form>
+                    {% else %}—{% endif %}
                 </td>
             </tr>
         {% endfor %}
         </tbody>
     </table>
+    <p>0 = unlimited. When changing the unit, enter both limits in the selected unit before saving. Status describes quota application, not free space.</p>
     {% else %}
     <p>No platform storage quotas configured.</p>
     {% endif %}
