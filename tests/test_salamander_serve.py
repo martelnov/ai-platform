@@ -51,19 +51,24 @@ class ServeTests(unittest.TestCase):
         self.assertIn('--https=8443', run.call_args.args)
         self.assertNotIn('off', run.call_args.args)
 
-    def test_comfyui_uses_distinct_port(self):
-        config = {'TCP': {'443': {'HTTPS': True}, '8443': {'HTTPS': True}}, 'Web': {}}
+    def test_comfyui_removes_only_legacy_port(self):
+        config = {'TCP': {'443': {'HTTPS': True}, '8444': {'HTTPS': True}},
+                  'Web': {'ai-test.ts.net:8444': {'Handlers': {'/': {'Proxy': 'http://127.0.0.1:8188'}}}}}
         with patch.object(manager, 'run', return_value=SimpleNamespace(stdout=json.dumps(config))) as run:
-            manager.ensure_comfyui_serve('ai-ts-1')
+            manager.remove_comfyui_serve('ai-ts-1')
         self.assertEqual(run.call_count, 2)
-        self.assertIn('--https=8444', run.call_args.args)
-        self.assertIn('http://127.0.0.1:8188', run.call_args.args)
+        run.assert_called_with('docker', 'exec', 'ai-ts-1', 'tailscale', 'serve', '--https=8444', 'off')
+
+    def test_comfyui_does_not_create_proxy(self):
+        with patch.object(manager, 'run', return_value=SimpleNamespace(stdout='{}')) as run:
+            manager.remove_comfyui_serve('ai-ts-1')
+        run.assert_called_once()
 
     def test_comfyui_refuses_conflicting_port(self):
         config = {'TCP': {'8444': {'HTTPS': True}}, 'Web': {'ai-test.ts.net:8444': {'Handlers': {'/': {'Proxy': 'http://127.0.0.1:9999'}}}}}
         with patch.object(manager, 'run', return_value=SimpleNamespace(stdout=json.dumps(config))) as run:
             with self.assertRaisesRegex(RuntimeError, 'unexpected proxy'):
-                manager.ensure_comfyui_serve('ai-ts-1')
+                manager.remove_comfyui_serve('ai-ts-1')
         run.assert_called_once()
 
 

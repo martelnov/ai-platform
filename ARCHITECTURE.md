@@ -50,8 +50,9 @@ Uživatel: sdílený Tailscale stroj                                   správa D
                                                   SalamanderRS, bez GPU
                                                   /data a /models per-user
 
+        +--> HTTPS :8188 přímo na Tailscale IPv4 --> ai-comfy-<id> [ON DEMAND]
+
   DALŠÍ PLÁNOVANÉ ON-DEMAND SLUŽBY (dosud neintegrované):
-    ComfyUI                  0/1/N GPU
     Ollama / Open WebUI      0/1/N GPU; nativní i kompatibilní API
     ACE-Step                 podle režimu
     další služby             podle profilu
@@ -73,6 +74,8 @@ Při provisioningu dostane uživatel Linux UID/GID, vlastní stromy DATA/MODELS 
 
 **Tailscale Serve uživatele:** port 443 směruje na launcher (`127.0.0.1:8080`), port 8443 na SalamanderRS (`127.0.0.1:8090`). Manager má konfiguraci 8443 přidávat pouze při shodě očekávaných pravidel; nesmí přepsat jinou existující konfiguraci. U vypnutého SalamanderRS zůstává druhý Serve route definovaný, ale backend není dostupný a žádný požadavek jej automaticky nespustí.
 
+ComfyUI používá nativní HTTPS na vlastní Tailscale IPv4 a portu 8188; URL obsahuje skutečné DNS jméno konektoru kvůli certifikátu. Localhost zůstává pro kontrolu připravenosti (TLS s ověřením jména a CA). Port 8444 se již nezřizuje. Host agent při každém novém startu získá certifikát pomocí `tailscale cert --min-validity=336h`, mimo uživatelské DATA/MODELS, a připojí pouze adresář certifikátu konkrétního konektoru jako read-only. Nepředává stav Tailscale ani přístupové tokeny. Pokud certifikát nelze získat, aplikace se nespustí. ComfyUI načítá certifikát při startu; při dlouhodobém nepřetržitém běhu je nutné aplikaci před expirací ukončit a znovu spustit. Vlastní custom nodes mohou klíč HTTPS své instance číst stejně jako samotný server; jde o certifikát DNS jména konektoru (sdíleného i s launcherem), nikoli autentizační klíč Tailscale. Přístup musí být omezen pravidly tailnetu na příslušného uživatele. SalamanderRS a administrace/launcher se nemění.
+
 Rozcestník má nabízet:
 
 | Funkce | GPU | Stav / provoz |
@@ -89,6 +92,20 @@ Rozcestník má nabízet:
 Tento výběr technologie rozcestníku a SalamanderRS již není otevřenou architektonickou otázkou.
 
 ## 4. Životní cyklus workloadů a jejich API
+
+### Výchozí přiřazení aplikací uživatelům
+
+Migrace `021_default_user_applications.sql` zavádí příznak `application_profiles.is_default_for_user`. Každá povolená aplikace určená uživatelům musí mít právě jeden bezpečný výchozí profil, který nevyžaduje GPU rezervaci. Pro SalamanderRS je to `default` (režim `utility`), pro ComfyUI `cpu-prep` (režim `preparation`).
+
+Databázové triggery vytvářejí jeden zastavený workload pro každý výchozí profil:
+
+- po vložení uživatele a následném vložení jeho Tailscale konektoru;
+- po vložení nové aplikace nebo jejího výchozího profilu;
+- po povolení uživatele, konektoru, aplikace nebo výchozího profilu.
+
+Migrace zároveň doplní výchozí workloady všem existujícím aktivním uživatelům s povoleným Tailscale konektorem. Existující workload stejné aplikace se zachová – například ComfyUI již běžící na `gpu-1` se nepřepíše ani nedostane druhý řádek. Vytvoření workloadu pouze přiřazuje aplikaci; kontejner se nespouští a GPU se nerezervuje.
+
+Při přidání další aplikace musí její registrační migrace označit právě jeden vhodný profil `is_default_for_user = true`. Profil nesmí vyžadovat rezervaci ani GPU; výkonnostní profily se volí až při spuštění.
 
 ### Ověřený vzor: SalamanderRS
 

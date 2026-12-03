@@ -87,8 +87,17 @@ class FakeCursor:
                               if x['host_id'] == host and x['enabled'] and x['present']),)]
         elif 'SELECT STARTS_AT, ENDS_AT, GPU_COUNT FROM RESERVATIONS' in query:
             self.rows = self.db.booking_rows
+        elif 'SELECT PCI_BUS_ID, GPU_UUID FROM GPU_DEVICES' in query:
+            pk, host = params
+            x = self.db.records.get(pk)
+            self.rows = [(x['pci_bus_id'], x['gpu_uuid'])] if x and x['host_id'] == host and x['retired_at'] is None else []
+        elif 'UPDATE GPU_DEVICES SET GPU_UUID' in query:
+            uuid, index, name, memory, cap, pk = params
+            self.db.records[pk].update(gpu_uuid=uuid, runtime_index=index, name=name, memory_total_bytes=memory, compute_capability=cap, present=True)
+        elif 'SELECT ID FROM GPU_DEVICES WHERE GPU_UUID' in query:
+            self.rows = [(x['id'],) for x in self.db.records.values() if x.get('gpu_uuid') == params[0]]
         elif 'INSERT INTO GPU_DEVICES' in query:
-            host, _uuid, bdf, _name, _vram, _numa, _gen, _width = params
+            host, _uuid, bdf, _name, _vram, _numa, _gen, _width, _index, _cap = params
             pk = self.db.next_id
             self.db.next_id += 1
             self.db.records[pk] = {
@@ -204,6 +213,31 @@ class GPUAdminWriteTests(unittest.TestCase):
                    if 'INSERT INTO gpu_devices' in sql)
         self.assertTrue(ins[1].startswith('inventory:'))
         self.assertEqual(ins[6:8], (1, 1))
+
+    def test_registers_nvidia_runtime(self):
+        self.detected[0]['nvidia'] = {'uuid': 'GPU-cf7db65e-c35e-f6be-19a5-5fac813957ec',
+            'name': 'RTX 3060', 'runtime_index': 0, 'vram_total_bytes': 12884901888,
+            'compute_capability': '8.6'}
+        self.register()
+        ins = next(params for sql, params in self.db.commands if 'INSERT INTO gpu_devices' in sql)
+        self.assertEqual(ins[1], self.detected[0]['nvidia']['uuid'])
+        self.assertEqual(ins[4], 12884901888)
+        self.assertEqual(ins[8:], (0, '8.6'))
+
+    def test_sync_preserves_id_and_enabled_and_rejects_replacement(self):
+        self.db.records[1]['gpu_uuid'] = 'inventory:old'
+        self.detected[1]['nvidia'] = {'uuid': 'GPU-cf7db65e-c35e-f6be-19a5-5fac813957ec',
+            'name': 'RTX 3060', 'runtime_index': 0, 'vram_total_bytes': 12884901888,
+            'compute_capability': '8.6'}
+        sync = self.endpoint('/admin/gpus/{gpu_id}/sync')
+        sync(self.req(), 1)
+        self.assertEqual(self.db.records[1]['gpu_uuid'], self.detected[1]['nvidia']['uuid'])
+        self.assertTrue(self.db.records[1]['enabled'])
+        self.assertEqual(self.db.records[1]['runtime_index'], 0)
+        self.detected[1]['nvidia']['uuid'] = 'GPU-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'
+        with self.assertRaises(HTTPException) as caught:
+            sync(self.req(), 1)
+        self.assertEqual(caught.exception.status_code, 409)
 
     def test_rejects_duplicate_pci_and_no_second_insert(self):
         with self.assertRaises(HTTPException) as caught:

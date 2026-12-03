@@ -59,6 +59,15 @@ class GPUInventoryTests(unittest.TestCase):
         self.assertEqual(found['amdgpu']['vram_total_bytes'], 4294967296)
         self.assertEqual(found['hwmon'][0]['readings']['temp1_input'], '42000')
 
+    def test_nvidia_runtime_matches_normalized_pci_address(self):
+        self.make_device('0000:02:00.0', '0x030000', '0x10de', '0x2504')
+        with patch.object(scanner, 'run_readonly', return_value={'status': 'ok', 'stdout':
+                '0, GPU-cf7db65e-c35e-f6be-19a5-5fac813957ec, 00000000:02:00.0, RTX 3060, 12288, 8.6'}):
+            found = scanner.scan_devices(self.root, lookup_names=False)[0]['nvidia']
+        self.assertEqual(found['runtime_index'], 0)
+        self.assertEqual(found['vram_total_bytes'], 12884901888)
+        self.assertEqual(found['compute_capability'], '8.6')
+
     def test_empty_sysfs(self):
         self.assertEqual(scanner.scan_devices(self.root), [])
 

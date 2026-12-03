@@ -155,6 +155,7 @@ def workload_describe(workload_id):
             'connector_id', uc.id,
             'connector_enabled', uc.enabled,
             'connector_status', uc.status,
+            'connector_dns_name', uc.dns_name,
             'application_code', a.code,
             'image', a.image,
             'application_enabled', a.enabled,

@@ -75,7 +75,11 @@ class ProfileTests(unittest.TestCase):
         self.cur.fetchall.return_value=[(1,),(2,)]
         with self.assertRaises(HTTPException): api.ensure_comfyui_workload(self.conn, IDENTITY)
     def test_url(self):
-        self.assertEqual(api.comfyui_url({'connector':{'dns_name':'ai-test.example.ts.net'}}),'https://ai-test.example.ts.net:8444/')
+        self.assertEqual(api.comfyui_url({'connector':{'dns_name':'AI-Test.example.ts.net.', 'address':'100.77.188.73'}}),'https://ai-test.example.ts.net:8188/')
+    def test_url_no_http_or_ip_fallback(self):
+        for name in (None, '', '100.77.188.73', 'evil.net', 'x.ts.net:8444', 'x.example.ts.net/path', '-x.example.ts.net'):
+            with self.subTest(name=name):
+                self.assertIsNone(api.comfyui_url({'connector':{'dns_name':name, 'address':'100.77.188.73'}}))
     @patch.object(api,'require_connector_auth')
     def test_unauthorized(self,auth):
         auth.side_effect=HTTPException(403,'Forbidden')

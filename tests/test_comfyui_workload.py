@@ -19,6 +19,7 @@ def work():
         'user_enabled': True, 'connector_enabled': True,
         'application_enabled': True, 'profile_enabled': True,
         'provisioning_status': 'ready', 'connector_status': 'running',
+        'connector_dns_name': 'ai-test.example.ts.net.',
         'application_code': 'comfyui', 'profile_name': 'cpu-prep',
         'requires_reservation': False, 'gpu_min': 0, 'gpu_max': 0,
         'resource_override_enabled': True,
@@ -116,6 +117,7 @@ class ComfyRuntimeTests(unittest.TestCase):
         self.assertIn('src=/AI/models/common,dst=/models/common,readonly', joined)
         self.assertIn('src=/AI/models/users/test,dst=/models/user', joined)
         self.assertIn('src=/AI/data/users/test/apps/comfyui,dst=/workspace', joined)
+        self.assertIn('src=/run/ai-platform/comfyui-tls/1,dst=/run/ai-platform/comfyui-tls,readonly', joined)
         self.assertIn('ai-platform-comfyui:universal', args)
         self.assertIn('COMFYUI_MODE=cpu', args)
         self.assertEqual(args[-1], 'ai-platform-comfyui:universal')
@@ -170,6 +172,7 @@ class ComfyRuntimeTests(unittest.TestCase):
                  'data': Path('/AI/data/users/test'), 'models': Path('/AI/models/users/test')}), \
              patch.object(agent, 'inspect_container', side_effect=[{'Id': 'ts-id', 'State': {'Running': True}}, None]), \
              patch.object(agent, 'tailscale_status', return_value={'BackendState': 'Running'}), \
+             patch.object(agent, 'comfyui_prepare_tls') as tls, \
              patch.object(agent, 'comfyui_prepare_workspace', return_value=Path('/AI/data/users/test/apps/comfyui')), \
              patch.object(agent, 'comfyui_docker_args', return_value=['docker', 'run', '-d', 'ok']), \
              patch.object(agent, 'container_running', return_value=True), \
@@ -177,6 +180,7 @@ class ComfyRuntimeTests(unittest.TestCase):
              patch.object(agent, 'run'):
             out = agent.workload_start({'workload_id': 5})
         self.assertEqual(out['status'], 'running')
+        tls.assert_called_once_with(1, 20000, {'BackendState': 'Running'}, w['connector_dns_name'])
         self.assertEqual([c.args[0] for c in helper.call_args_list],
                          ['workload-set-starting', 'workload-set-running'])
 

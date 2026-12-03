@@ -5,6 +5,7 @@ import json
 import os
 import re
 import socketserver
+import ssl
 import threading
 import subprocess
 import tempfile
@@ -15,6 +16,8 @@ from pathlib import Path
 
 SOCKET_PATH = "/run/ai-platform/agent.sock"
 CONFIG_FILE = "/etc/ai-platform/config.toml"
+COMFYUI_TLS_ROOT = Path("/run/ai-platform/comfyui-tls")
+COMFYUI_TLS_MOUNT = "/run/ai-platform/comfyui-tls"
 
 MAX_REQUEST = 65536
 
@@ -1700,6 +1703,8 @@ def workload_fscrypt_root_relevant(spec, er):
     binds the whole data tree, so preserve its existing safety restriction.
     Treat malformed paths and unexpected trees as relevant (fail closed).
     """
+    if spec.get("application_code") == "salamander":
+        return False
     if spec.get("application_code") != "comfyui":
         return True
     if er.get("tree") != "data":
@@ -2123,6 +2128,83 @@ def comfyui_gpu_uuids(spec):
     return uuids
 
 
+def comfyui_tls_directory(connector_id):
+    return COMFYUI_TLS_ROOT / str(positive_int(connector_id, "connector_id"))
+
+
+def comfyui_tls_hostname(value):
+    name = value.lower().rstrip(".") if isinstance(value, str) else ""
+    if len(name) > 253 or not re.fullmatch(
+        r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,}ts\.net", name
+    ):
+        return None
+    return name
+
+
+def comfyui_prepare_tls(connector_id, gid, status, expected_dns_name):
+    """Install the connector's certificate outside all user storage.
+
+    Call only for a stopped workload under WORKLOAD_LOCK. Tailscale manages
+    issuance/cache; ask for at least 14 days remaining at each new start.
+    ComfyUI loads its own SSLContext, not a reverse proxy.
+    """
+    name = comfyui_tls_hostname((status.get("Self") or {}).get("DNSName"))
+    if not name or name != comfyui_tls_hostname(expected_dns_name):
+        raise RuntimeError("ComfyUI TLS: connector DNS name missing or mismatched; refresh connector registration")
+    gid = positive_int(gid, "gid", 20000, 59999)
+    target = comfyui_tls_directory(connector_id)
+    COMFYUI_TLS_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
+    if COMFYUI_TLS_ROOT.is_symlink() or COMFYUI_TLS_ROOT.stat().st_uid != 0:
+        raise RuntimeError("unsafe ComfyUI TLS root")
+    os.chmod(COMFYUI_TLS_ROOT, 0o700)
+    ts_name = f"ai-ts-{connector_id}"
+    prefix = ["docker", "exec", "--user", "0:0", ts_name]
+    with tempfile.TemporaryDirectory(prefix="cert-", dir=COMFYUI_TLS_ROOT) as staging:
+        stage = Path(staging)
+        remote = run(prefix + ["mktemp", "-d", "/tmp/ai-comfy-tls.XXXXXXXX"],
+                     timeout=5).stdout.strip()
+        if not re.fullmatch(r"/tmp/ai-comfy-tls\.[A-Za-z0-9]{8}", remote):
+            raise RuntimeError("invalid temporary TLS path")
+        try:
+            # Never include the private key in RPC responses, environment
+            # variables, command output or application storage.
+            result = run(prefix + ["tailscale", "cert", "--min-validity=336h",
+                                   f"--cert-file={remote}/cert.pem",
+                                   f"--key-file={remote}/key.pem", name],
+                         check=False, timeout=70)
+            if result.returncode:
+                raise RuntimeError("ComfyUI TLS: tailscale cert failed; check HTTPS certificate settings and connector logs")
+            for filename in ("cert.pem", "key.pem"):
+                path = stage / filename
+                run(["docker", "cp", f"{ts_name}:{remote}/{filename}", str(path)],
+                    timeout=10)
+                if path.is_symlink() or not path.is_file():
+                    raise RuntimeError("invalid TLS file")
+        finally:
+            try:
+                result = run(prefix + ["rm", "-rf", remote], check=False, timeout=5)
+                if result.returncode:
+                    print(f"{ts_name}: TLS temporary-file cleanup failed", flush=True)
+            except (OSError, subprocess.TimeoutExpired):
+                print(f"{ts_name}: TLS temporary-file cleanup failed", flush=True)
+
+        # Catch a malformed certificate or mismatched key before allocation.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(str(stage / "cert.pem"), str(stage / "key.pem"))
+        (stage / "hostname").write_text(name + "\n", encoding="ascii")
+        target.mkdir(mode=0o700, exist_ok=True)
+        if target.is_symlink() or target.stat().st_uid != 0:
+            raise RuntimeError("unsafe connector TLS directory")
+        for filename in ("cert.pem", "key.pem", "hostname"):
+            path = stage / filename
+            os.chown(path, 0, gid)
+            os.chmod(path, 0o440)
+            os.replace(path, target / filename)
+        os.chown(target, 0, gid)
+        os.chmod(target, 0o750)
+    return name
+
+
 def comfyui_docker_args(spec, roots, workspace, connector_id, uid, gid):
     cfg = load_config()
     models_root = Path(cfg["paths"]["models_root"])
@@ -2164,6 +2246,7 @@ def comfyui_docker_args(spec, roots, workspace, connector_id, uid, gid):
         (workspace, "/workspace", False),
         (roots["models"], "/models/user", False),
         (common, "/models/common", True),
+        (comfyui_tls_directory(connector_id), COMFYUI_TLS_MOUNT, True),
     ):
         mount = f"type=bind,src={source},dst={target}"
         if ro:
@@ -2212,6 +2295,9 @@ def comfyui_workload_start(spec):
             return {"ok": True, "status": "running", "container": name, "existing": True}
         run(["docker", "rm", name])
     workspace = comfyui_prepare_workspace(roots, uid, gid)
+    # Issue or renew before acquiring a GPU or setting workload-starting.
+    # Failure leaves the workload stopped; never silently fall back to HTTP.
+    comfyui_prepare_tls(connector_id, gid, status, spec.get("connector_dns_name"))
     workload_id = spec["id"]
 
     if gpu_mode:
@@ -2262,10 +2348,21 @@ def comfyui_workload_start(spec):
 
 
 def comfyui_http_ready(name):
-    # Probe inside the validated container, not via the public proxy.
+    # Use loopback for transport, but verify the actual DNS name with SNI and
+    # the system CA store. No external proxy or unverified TLS context.
+    probe = r"""
+import http.client, socket, ssl
+from pathlib import Path
+hostname = Path('/run/ai-platform/comfyui-tls/hostname').read_text().strip()
+with socket.create_connection(('127.0.0.1', 8188), timeout=2) as raw:
+    with ssl.create_default_context().wrap_socket(raw, server_hostname=hostname) as conn:
+        conn.sendall(('GET / HTTP/1.1\r\nHost: ' + hostname + ':8188\r\nConnection: close\r\n\r\n').encode('ascii'))
+        response = http.client.HTTPResponse(conn)
+        response.begin()
+        raise SystemExit(0 if response.status == 200 else 1)
+"""
     try:
-        result = run(["docker", "exec", name, "python", "-c",
-                      "import http.client; c=http.client.HTTPConnection('127.0.0.1',8188,timeout=2); c.request('GET','/'); r=c.getresponse(); raise SystemExit(0 if r.status == 200 else 1)"],
+        result = run(["docker", "exec", name, "python", "-c", probe],
                      check=False, timeout=5)
         return result.returncode == 0
     except (OSError, subprocess.TimeoutExpired):

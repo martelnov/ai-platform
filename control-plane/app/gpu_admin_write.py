@@ -155,7 +155,9 @@ def add_gpu_write_routes(
             if not isinstance(name, str) or not name.strip():
                 raise HTTPException(502, "GPU scanner did not supply a model name")
             name = name.strip()[:500]
-            gpu_data = device.get("amdgpu") or {}
+            nvidia = device.get("nvidia") or {}
+            gpu_data = nvidia or device.get("amdgpu") or {}
+            name = nvidia.get("name") or name
             pcie = device.get("pcie") or {}
             vram = _safe_int(gpu_data.get("vram_total_bytes"), min_value=1) if isinstance(gpu_data, dict) else None
             numa = _safe_int(device.get("numa_node"))
@@ -175,20 +177,58 @@ def add_gpu_write_routes(
                     raise HTTPException(409, "Adapter already registered at this PCI address")
                 # Never derive a durable GPU identity from a potentially changing PCI slot.
                 # This is a unique, persistent *inventory key*, not a physical UUID.
-                inventory_uuid = "inventory:" + uuid4().hex
+                inventory_uuid = nvidia.get("uuid") or "inventory:" + uuid4().hex
+                if nvidia:
+                    cur.execute("SELECT id FROM gpu_devices WHERE gpu_uuid = %s", (inventory_uuid,))
+                    if cur.fetchone() is not None:
+                        raise HTTPException(409, "Hardware UUID already registered")
                 cur.execute(
                     """INSERT INTO gpu_devices
                        (host_id, gpu_uuid, pci_bus_id, name, memory_total_bytes,
-                        numa_node, pcie_generation, pcie_width, enabled, present)
-                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, false, true)
+                        numa_node, pcie_generation, pcie_width, runtime_index, compute_capability, enabled, present)
+                       VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, false, true)
                        RETURNING id""",
                     (host_id, inventory_uuid, bdf, name, vram, numa,
-                     generation, width),
+                     generation, width, nvidia.get("runtime_index"), nvidia.get("compute_capability")),
                 )
                 gpu_id = cur.fetchone()[0]
         return {"id": gpu_id, "host_id": host_id, "pci_bus_id": bdf,
                 "name": name, "enabled": False, "present": True,
-                "identity_note": "Inventory UUID is not a hardware identity"}
+                "identity_note": "Hardware UUID" if nvidia else "Inventory UUID is not a hardware identity"}
+
+    @router.post("/admin/gpus/{gpu_id}/sync")
+    def sync_gpu(request: Request, gpu_id: int):
+        with db_connect() as conn:
+            identity = require_admin(request, conn)
+            check_csrf(request, identity, csrf_token)
+            _lock_reservations(conn)
+            host_id = single_host_id(conn)
+            with conn.cursor() as cur:
+                cur.execute("""SELECT pci_bus_id, gpu_uuid FROM gpu_devices
+                               WHERE id = %s AND host_id = %s AND retired_at IS NULL
+                               FOR UPDATE""", (gpu_id, host_id))
+                row = cur.fetchone()
+                if row is None:
+                    raise HTTPException(404, "GPU registration not found")
+                bdf, old_uuid = row
+                device = scan_device(host_agent_request, agent_result, _as_bdf(bdf))
+                nvidia = device.get("nvidia") or {}
+                if not nvidia.get("uuid"):
+                    raise HTTPException(409, "NVIDIA runtime not available")
+                new_uuid = nvidia["uuid"]
+                if old_uuid != new_uuid and not old_uuid.startswith("inventory:"):
+                    raise HTTPException(409, "GPU hardware UUID mismatch")
+                cur.execute("SELECT id FROM gpu_devices WHERE gpu_uuid = %s", (new_uuid,))
+                existing = cur.fetchone()
+                if existing is not None and existing[0] != gpu_id:
+                    raise HTTPException(409, "Hardware UUID already registered")
+                cur.execute("""UPDATE gpu_devices SET gpu_uuid = %s, runtime_index = %s,
+                               name = %s, memory_total_bytes = %s, compute_capability = %s,
+                               present = true, last_seen_at = now(), updated_at = now()
+                               WHERE id = %s""",
+                            (new_uuid, nvidia['runtime_index'], nvidia['name'],
+                             nvidia['vram_total_bytes'], nvidia['compute_capability'], gpu_id))
+        return {"id": gpu_id, "gpu_uuid": new_uuid}
 
     @router.post("/admin/gpus/{gpu_id}/enabled")
     def set_gpu_enabled(request: Request, gpu_id: int, body: GPUEnabledChange):

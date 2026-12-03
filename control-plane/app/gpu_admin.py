@@ -50,6 +50,11 @@ def reconcile_inventory(detected: list[dict], registered: list[dict]) -> list[di
             record = matches[0]
             scan_status = "registered"
             match_basis = "pci_bus_id_provisional"
+            hardware_uuid = (device.get("nvidia") or {}).get("uuid")
+            if hardware_uuid and record.get("gpu_uuid") == hardware_uuid:
+                match_basis = "hardware_uuid"
+            elif hardware_uuid and str(record.get("gpu_uuid", "")).startswith("GPU-"):
+                match_basis = "hardware_uuid_mismatch"
         else:
             # A scan of a retired PCI slot is NOT a second GPU. Display the
             # observed adapter together with the most recent retired record.

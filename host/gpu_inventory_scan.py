@@ -9,6 +9,8 @@ an admin-authorized RPC; never expose this module as a general command runner.
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import re
 import shutil
@@ -109,6 +111,35 @@ def read_hwmon(device: Path) -> list[dict[str, Any]]:
     return result
 
 
+def nvidia_runtime_inventory() -> dict[str, dict]:
+    result = run_readonly(['nvidia-smi',
+        '--query-gpu=index,uuid,pci.bus_id,name,memory.total,compute_cap',
+        '--format=csv,noheader,nounits'])
+    if result['status'] != 'ok' or result.get('truncated'):
+        return {}
+    devices = {}
+    for row in csv.reader(io.StringIO(result['stdout']), skipinitialspace=True):
+        if len(row) != 6:
+            continue
+        index, uuid, address, name, memory, capability = (v.strip() for v in row)
+        match = re.fullmatch(r'([0-9a-fA-F]{4,8}):([0-9a-fA-F]{2}:[0-9a-fA-F]{2}\.[0-7])', address)
+        if not match or int(match[1], 16) > 65535:
+            continue
+        bdf = f'{int(match[1], 16):04x}:{match[2].lower()}'
+        if not re.fullmatch(r'GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}', uuid):
+            continue
+        try:
+            index, memory = int(index), int(memory)
+        except ValueError:
+            continue
+        if index < 0 or memory <= 0 or not re.fullmatch(r'\d+\.\d+', capability):
+            continue
+        devices[bdf] = {'uuid': uuid, 'runtime_index': index, 'name': name,
+                        'vram_total_bytes': memory * 1048576,
+                        'compute_capability': capability}
+    return devices
+
+
 def scan_devices(sysfs_root: Path = SYSFS_PCI, *, lookup_names: bool = True) -> list[dict[str, Any]]:
     """Discover *all* PCI graphics adapters, independent of vendor or driver."""
     devices = []
@@ -160,6 +191,11 @@ def scan_devices(sysfs_root: Path = SYSFS_PCI, *, lookup_names: bool = True) -> 
             'drm': {'card_nodes': card_nodes, 'render_nodes': render_nodes},
             'hwmon': read_hwmon(device),
         })
+    if any(d['vendor_id'] == '0x10de' for d in devices):
+        runtime = nvidia_runtime_inventory()
+        for device in devices:
+            if device['vendor_id'] == '0x10de' and device['pci_bus_id'] in runtime:
+                device['nvidia'] = runtime[device['pci_bus_id']]
     return devices
 
 

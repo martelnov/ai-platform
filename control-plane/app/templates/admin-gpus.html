@@ -177,6 +177,7 @@
             (earlierRetired
                 ? `PCI adresu ${pci} už používala vyřazená karta. Registruj pouze JINOU fyzickou kartu; pokud jde o původní kartu, obnov její registraci. Registrovat novou kartu jako zakázanou?`
                 : `Registrovat kartu na adrese ${pci} jako zakázanou?`)
+            : action === 'sync' ? `Aktualizovat runtime údaje GPU č. ${r.id}? Potvrď, že jde o stejnou fyzickou kartu.`
             : action === 'enable' ? `Povolit GPU č. ${r.id} pro rezervace? Potvrď, že jde o správnou fyzickou kartu.`
             : action === 'disable' ? `Zakázat GPU č. ${r.id}? Existující rezervace mohou operaci zablokovat.`
             : action === 'retire' ? `Vyřadit GPU č. ${r.id}? Záznam zůstane v databázi, karta bude zakázaná. Existující rezervace mohou vyřazení zablokovat.`
@@ -186,6 +187,8 @@
         try {
             if (action === 'register') {
                 await writeGPU('/admin/gpus/register', {pci_bus_id: pci});
+            } else if (action === 'sync') {
+                await writeGPU(`/admin/gpus/${r.id}/sync`, {});
             } else if (action === 'enable' || action === 'disable') {
                 await writeGPU(`/admin/gpus/${r.id}/enabled`, {enabled: action === 'enable'});
             } else if (action === 'retire' || action === 'restore') {
@@ -213,6 +216,8 @@
             actions.push(['restore', 'Obnovit (zakázanou)']);
             if (d) actions.push(['register', 'Registrovat náhradu']);
         } else if (r) {
+            if (d && d.nvidia && item.match_basis !== 'hardware_uuid_mismatch') actions.push(['sync', 'Synchronizovat GPU']);
+            if (item.match_basis === 'hardware_uuid_mismatch') holder.appendChild(document.createTextNode('Nesouhlasí hardwarové UUID. '));
             if (r.enabled) actions.push(['disable', 'Zakázat']);
             else if (d) actions.push(['enable', 'Povolit']);
             actions.push(['retire', 'Vyřadit']);

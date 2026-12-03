@@ -661,8 +661,16 @@ def comfyui_workload_for(conn, identity):
 
 
 def comfyui_url(identity):
-    url = salamander_url(identity)
-    return url.replace(":8443/", ":8444/") if url else None
+    # The certificate identifies the connector DNS name, not its Tailscale IP.
+    # Port 8188 belongs directly to ComfyUI; no Tailscale Serve routing.
+    import re
+    value = identity["connector"].get("dns_name")
+    name = value.lower().rstrip(".") if isinstance(value, str) else ""
+    if len(name) > 253 or not re.fullmatch(
+        r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,}ts\.net", name
+    ):
+        return None
+    return f"https://{name}:8188/"
 
 
 @app.get("/v1/comfyui")
