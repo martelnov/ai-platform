@@ -264,6 +264,8 @@ def workload_allocate_gpus(workload_id):
                 w.status,
                 w.mode,
                 w.reservation_id,
+                a.code AS application_code,
+                a.config->>'runtime' AS application_runtime,
                 ap.name AS profile_name,
                 ap.gpu_min,
                 ap.gpu_max,
@@ -283,7 +285,9 @@ def workload_allocate_gpus(workload_id):
             JOIN reservations r ON r.id = w.reservation_id
             WHERE w.id = {workload_id}
               AND h.name = {sql_text(node)}
-              AND a.code = 'comfyui'
+              AND (a.code = 'comfyui'
+                   OR (a.code NOT IN ('comfyui', 'salamander')
+                       AND a.config->>'runtime' = 'generic-docker-v1'))
               AND a.enabled
               AND ap.enabled
               AND u.enabled
@@ -295,15 +299,24 @@ def workload_allocate_gpus(workload_id):
 
             IF target.mode <> 'gpu'
                OR target.requires_reservation IS NOT TRUE
-               OR target.profile_name NOT IN ('gpu-1', 'gpu-2')
+               OR (target.application_code = 'comfyui'
+                   AND target.profile_name NOT IN ('gpu-1', 'gpu-2'))
             THEN
                 RAISE EXCEPTION 'Invalid GPU workload profile';
             END IF;
 
-            requested := CASE target.profile_name
-                WHEN 'gpu-1' THEN 1
-                WHEN 'gpu-2' THEN 2
-            END;
+            IF target.application_code = 'comfyui' THEN
+                requested := CASE target.profile_name
+                    WHEN 'gpu-1' THEN 1
+                    WHEN 'gpu-2' THEN 2
+                END;
+            ELSE
+                IF target.gpu_min < 1 OR target.gpu_min <> target.gpu_max
+                   OR target.gpu_min > 128 THEN
+                    RAISE EXCEPTION 'Invalid generic GPU profile capacity';
+                END IF;
+                requested := target.gpu_min;
+            END IF;
 
             IF target.gpu_min <> requested
                OR target.gpu_max <> requested
@@ -409,8 +422,11 @@ def workload_release_gpus(workload_id):
             JOIN applications a ON a.id = ap.application_id
             WHERE w.id = {workload_id}
               AND h.name = {sql_text(node)}
-              AND a.code = 'comfyui'
-              AND ap.name IN ('gpu-1', 'gpu-2')
+              AND ((a.code = 'comfyui' AND ap.name IN ('gpu-1', 'gpu-2'))
+                   OR (a.code NOT IN ('comfyui', 'salamander')
+                       AND a.config->>'runtime' = 'generic-docker-v1'
+                       AND ap.requires_reservation = true
+                       AND ap.gpu_min = ap.gpu_max AND ap.gpu_min > 0))
             FOR UPDATE OF w;
 
             IF NOT FOUND THEN
@@ -450,6 +466,9 @@ def workload_set_status(workload_id, status):
                   THEN CASE
                     WHEN a.code = 'salamander' THEN 'ai-files-' || w.user_id::text
                     WHEN a.code = 'comfyui' THEN 'ai-comfy-' || w.user_id::text
+                    WHEN a.code NOT IN ('comfyui', 'salamander')
+                         AND a.config->>'runtime' = 'generic-docker-v1'
+                      THEN 'ai-generic-' || w.id::text
                     ELSE w.container_name
                   END
                 ELSE w.container_name
@@ -480,6 +499,12 @@ def workload_set_status(workload_id, status):
                       OR
                       (ap.name = 'gpu-2' AND ap.gpu_min = 2 AND ap.gpu_max = 2)
                   ))
+               OR (a.code NOT IN ('comfyui', 'salamander')
+                   AND a.config->>'runtime' = 'generic-docker-v1'
+                   AND ((w.mode = 'preparation' AND ap.requires_reservation = false
+                         AND ap.gpu_min = 0 AND ap.gpu_max = 0)
+                      OR (w.mode = 'gpu' AND ap.requires_reservation = true
+                          AND ap.gpu_min = ap.gpu_max AND ap.gpu_min > 0)))
           )
         RETURNING w.id;
         """
@@ -515,6 +540,12 @@ def workload_list_local():
                       OR
                       (ap.name = 'gpu-2' AND ap.gpu_min = 2 AND ap.gpu_max = 2)
                   ))
+               OR (a.code NOT IN ('comfyui', 'salamander')
+                   AND a.config->>'runtime' = 'generic-docker-v1'
+                   AND ((w.mode = 'preparation' AND ap.requires_reservation = false
+                         AND ap.gpu_min = 0 AND ap.gpu_max = 0)
+                      OR (w.mode = 'gpu' AND ap.requires_reservation = true
+                          AND ap.gpu_min = ap.gpu_max AND ap.gpu_min > 0)))
           );
         """
     )

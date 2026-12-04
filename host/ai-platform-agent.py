@@ -2419,12 +2419,336 @@ def comfyui_workload_stop(spec):
     return {"ok": True, "status": "stopped", "existing": True}
 
 
+# GENERIC_DOCKER_WORKLOAD_V1
+# The DB/helper is the only source of runtime settings; requests supply only ID.
+def is_generic_workload(spec):
+    cfg = spec.get("application_config")
+    return (spec.get("application_code") not in ("salamander", "comfyui")
+            and isinstance(cfg, dict) and cfg.get("runtime") == "generic-docker-v1")
+
+
+def generic_validate(spec, *, start=False, require_allocation=True):
+    if not is_generic_workload(spec):
+        raise ValueError("unsupported generic application")
+    code = spec.get("application_code")
+    if not isinstance(code, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,40}", code):
+        raise ValueError("invalid generic application code")
+    positive_int(spec.get("id"), "workload_id")
+    user_id = positive_int(spec.get("user_id"), "user_id")
+    connector_id = positive_int(spec.get("connector_id"), "connector_id")
+    uid = positive_int(spec.get("uid"), "uid", 20000, 59999)
+    gid = positive_int(spec.get("gid"), "gid", 20000, 59999)
+    username = spec.get("username")
+    if not isinstance(username, str) or not USERNAME_RE.fullmatch(username):
+        raise ValueError("invalid username")
+    if spec.get("host_name") != load_config()["node"]["name"]:
+        raise ValueError("workload assigned to another host")
+    if type(spec.get("cpu_limit")) not in (int, float) or not 0 < spec["cpu_limit"] <= 256:
+        raise ValueError("invalid CPU limit")
+    positive_int(spec.get("memory_limit_bytes"), "memory_limit_bytes", 256 * 1024**2)
+    if not isinstance(spec.get("image"), str) or not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/@-]{0,255}", spec["image"]):
+        raise ValueError("invalid generic Docker image")
+    if not isinstance(spec.get("environment"), dict):
+        raise ValueError("invalid environment")
+    # InvokeAI needs a persistent /invokeai root. Reject configurations that
+    # would silently write accounts, generated images or model metadata into
+    # an ephemeral Docker layer.
+    if code == "invokeai":
+        from invokeai_runtime import validate_invokeai_spec
+        validate_invokeai_spec(spec)
+    command = spec.get("command")
+    if command is not None and (not isinstance(command, list) or
+            any(not isinstance(item, str) for item in command)):
+        raise ValueError("invalid command")
+    if spec.get("mode") == "gpu":
+        minimum = positive_int(spec.get("gpu_min"), "gpu_min")
+        maximum = positive_int(spec.get("gpu_max"), "gpu_max", minimum, 128)
+        if spec.get("requires_reservation") is not True:
+            raise ValueError("GPU profile requires reservation")
+        allocated = spec.get("allocated_gpus") or []
+        if minimum != maximum:
+            raise ValueError("generic GPU count must be fixed per profile")
+        if start:
+            reservation = spec.get("reservation")
+            if (not isinstance(reservation, dict) or
+                    reservation.get("id") != spec.get("reservation_id") or
+                    reservation.get("user_id") != spec.get("user_id") or
+                    reservation.get("valid_now") is not True or
+                    type(reservation.get("gpu_count")) is not int or
+                    reservation["gpu_count"] < minimum):
+                raise ValueError("invalid GPU reservation")
+        if require_allocation and len(allocated) != minimum:
+            raise ValueError("incorrect GPU allocation")
+    elif spec.get("mode") == "preparation":
+        if (spec.get("gpu_min") != 0 or spec.get("gpu_max") != 0 or
+                spec.get("requires_reservation") is not False):
+            raise ValueError("invalid preparation profile")
+        if spec.get("allocated_gpus") or spec.get("reservation_id") is not None:
+            raise ValueError("CPU profile has GPU allocation or reservation")
+    else:
+        raise ValueError("unsupported generic workload mode")
+    if start:
+        if not all(spec.get(key) is True for key in (
+                "user_enabled", "connector_enabled", "application_enabled", "profile_enabled")):
+            raise RuntimeError("user, connector or application disabled")
+        if spec.get("provisioning_status") != "ready" or spec.get("connector_status") != "running":
+            raise RuntimeError("user or connector not ready")
+    return user_id, connector_id, uid, gid, username
+
+
+def generic_gpu_uuids(spec):
+    if spec.get("mode") != "gpu":
+        return []
+    allocated = spec.get("allocated_gpus") or []
+    minimum, maximum = spec["gpu_min"], spec["gpu_max"]
+    if len(allocated) != minimum or minimum != maximum:
+        raise ValueError("wrong GPU allocation count")
+    host_id = positive_int(spec.get("host_id"), "host_id")
+    uuids = []
+    for gpu in allocated:
+        if (not isinstance(gpu, dict) or gpu.get("host_id") != host_id or
+                gpu.get("enabled") is not True or gpu.get("present") is not True):
+            raise ValueError("GPU unavailable")
+        uuid = gpu.get("gpu_uuid")
+        if not isinstance(uuid, str) or not re.fullmatch(
+                r"GPU-[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}", uuid):
+            raise ValueError("invalid GPU UUID")
+        uuids.append(uuid)
+    if len(set(uuids)) != len(uuids):
+        raise ValueError("duplicate GPU UUID")
+    return uuids
+
+
+def generic_container_name(spec):
+    return f"ai-generic-{positive_int(spec.get('id'), 'workload_id')}"
+
+
+def generic_container_validate(info, spec):
+    cfg = info.get("Config") or {}
+    labels = cfg.get("Labels") or {}
+    expected = {
+        "ai.platform.component": "generic-workload",
+        "ai.platform.user_id": str(spec["user_id"]),
+        "ai.platform.connector_id": str(spec["connector_id"]),
+        "ai.platform.workload_id": str(spec["id"]),
+    }
+    if labels.get("ai.platform.application") != spec.get("application_code"):
+        raise RuntimeError("generic container application mismatch")
+    if any(labels.get(k) != v for k, v in expected.items()):
+        raise RuntimeError("refusing to manage a container with different ownership")
+    if cfg.get("Image") != spec["image"] or cfg.get("User") != f"{spec['uid']}:{spec['gid']}":
+        raise RuntimeError("generic container image or UID/GID mismatch")
+
+
+def invokeai_validate_tls_container(info, connector_id):
+    """Reject pre-HTTPS containers rather than quietly serving plaintext."""
+    env = (info.get("Config") or {}).get("Env") or []
+    expected = {"INVOKEAI_SSL_CERTFILE": COMFYUI_TLS_MOUNT + "/cert.pem",
+                "INVOKEAI_SSL_KEYFILE": COMFYUI_TLS_MOUNT + "/key.pem"}
+    # Match exact keys; duplicate env entries would be ambiguous.
+    for key, value in expected.items():
+        matches = [item for item in env if item.startswith(key + "=")]
+        if matches != [key + "=" + value]:
+            raise RuntimeError("InvokeAI container lacks required TLS environment; stop/recreate it")
+    mount = (info.get("Mounts") or [])
+    if not any(item.get("Destination") == COMFYUI_TLS_MOUNT and
+               item.get("Source") == str(comfyui_tls_directory(connector_id)) and
+               item.get("RW") is False for item in mount):
+        raise RuntimeError("InvokeAI container lacks read-only TLS certificate mount")
+
+
+def generic_container_validate_gpus(info, spec):
+    expected = set(generic_gpu_uuids(spec))
+    reqs = (info.get("HostConfig") or {}).get("DeviceRequests") or []
+    if not expected:
+        if reqs:
+            raise RuntimeError("CPU workload acquired GPU devices")
+        return
+    if len(reqs) != 1:
+        raise RuntimeError("unexpected GPU device requests")
+    req = reqs[0]
+    devices = req.get("DeviceIDs") or []
+    if (req.get("Driver") not in ("", "nvidia") or req.get("Count", 0) != 0 or
+            len(devices) != len(expected) or set(devices) != expected or
+            not any("gpu" in group for group in (req.get("Capabilities") or []))):
+        raise RuntimeError("container GPU allocation differs from database")
+
+
+def generic_workload_start(spec):
+    from generic_docker_runtime import docker_run_argv
+    gpu_mode = spec.get("mode") == "gpu"
+    _, connector_id, uid, gid, _ = generic_validate(
+        spec, start=True, require_allocation=False)
+    roots = workload_storage_preflight(
+        spec, validator=lambda s, **kw: generic_validate(s, require_allocation=False, **kw))
+    ts_info = inspect_container(f"ai-ts-{connector_id}")
+    if ts_info is None or not ts_info["State"]["Running"]:
+        raise RuntimeError("Tailscale connector is not running")
+    ts_state = tailscale_status(f"ai-ts-{connector_id}")
+    if not ts_state or ts_state.get("BackendState") != "Running":
+        raise RuntimeError("Tailscale connector is not ready")
+    name = generic_container_name(spec)
+    run(["docker", "image", "inspect", spec["image"]])
+    current = inspect_container(name)
+    if current is not None:
+        generic_container_validate(current, spec)
+        if current["State"]["Running"]:
+            generic_validate(spec, start=True)
+            generic_container_validate_gpus(current, spec)
+            if current["HostConfig"]["NetworkMode"] != "container:" + ts_info["Id"]:
+                raise RuntimeError("unexpected generic container network")
+            if spec.get("application_code") == "invokeai":
+                # Never report a legacy HTTP-only instance as HTTPS-ready.
+                invokeai_validate_tls_container(current, connector_id)
+            helper_workload_command("workload-set-running", spec["id"])
+            if spec.get("application_code") == "invokeai":
+                from invokeai_runtime import schedule_invokeai_model_sync
+                schedule_invokeai_model_sync(name)
+            return {"ok": True, "status": "running", "container": name, "existing": True}
+        run(["docker", "rm", name])
+    if spec.get("application_code") == "invokeai":
+        # Same connector certificate as ComfyUI; issue before reserving GPUs.
+        comfyui_prepare_tls(connector_id, gid, ts_state, spec.get("connector_dns_name"))
+    if gpu_mode:
+        helper_workload_command("workload-allocate-gpus", spec["id"])
+    else:
+        helper_workload_command("workload-set-starting", spec["id"])
+    try:
+        if gpu_mode:
+            spec = load_workload(spec["id"])
+            generic_validate(spec, start=True)
+        common = Path(load_config()["paths"]["models_root"]) / "common"
+        if common.is_symlink() or not common.is_dir() or common.resolve() != common:
+            raise RuntimeError("invalid common models root")
+        # Fail closed for encrypted trees. Generic runtime mounts DATA and MODELS.
+        for tree in ("data", "models"):
+            if roots[tree].is_symlink():
+                raise RuntimeError("symlink storage root")
+        mounts = [(str(roots["data"]), "/data", False),
+                  (str(roots["models"]), "/models/user", False),
+                  (str(common), "/models/common", True)]
+        if spec.get("application_code") == "invokeai":
+            from invokeai_runtime import prepare_invokeai_workspace, ensure_invokeai_single_user
+            workspace = prepare_invokeai_workspace(roots["data"], uid, gid)
+            ensure_invokeai_single_user(workspace, uid, gid)
+            mounts.append((str(workspace), "/invokeai", False))
+            mounts.append((str(comfyui_tls_directory(connector_id)), COMFYUI_TLS_MOUNT, True))
+        args = docker_run_argv(
+            container_name=name, image=spec["image"], connector_id=connector_id,
+            user_id=spec["user_id"], workload_id=spec["id"], uid=uid, gid=gid,
+            cpu_limit=spec["cpu_limit"], memory_limit_bytes=spec["memory_limit_bytes"],
+            gpu_uuids=generic_gpu_uuids(spec),
+            mounts=mounts,
+            environment=spec["environment"], command=spec.get("command") or ())
+        image_index = len(args) - 1 - len(spec.get("command") or [])
+        extra_args = (["--label", "ai.platform.application=" + spec["application_code"]]
+                      + docker_cpuset_args(spec))
+        if spec.get("application_code") == "invokeai":
+            # The upstream entrypoint calls usermod/chown/gosu and expects root.
+            # Keep Docker --user UID:GID; invoke the executable directly instead.
+            # This override is fixed by the agent, never supplied by a user.
+            from invokeai_runtime import invokeai_docker_overrides
+            extra_args += invokeai_docker_overrides()
+            extra_args += ["--env", "INVOKEAI_SSL_CERTFILE=" + COMFYUI_TLS_MOUNT + "/cert.pem",
+                           "--env", "INVOKEAI_SSL_KEYFILE=" + COMFYUI_TLS_MOUNT + "/key.pem"]
+        args[image_index:image_index] = extra_args
+        run(args, timeout=90)
+        if not container_running(name):
+            raise RuntimeError("generic workload exited immediately")
+        info = inspect_container(name)
+        generic_container_validate(info, spec)
+        generic_container_validate_gpus(info, spec)
+        if info["HostConfig"]["NetworkMode"] != "container:" + ts_info["Id"]:
+            raise RuntimeError("generic workload network mismatch")
+        helper_workload_command("workload-set-running", spec["id"])
+        if spec.get("application_code") == "invokeai":
+            from invokeai_runtime import schedule_invokeai_model_sync
+            schedule_invokeai_model_sync(name)
+    except Exception:
+        info = inspect_container(name)
+        if info is not None:
+            generic_container_validate(info, spec)
+            run(["docker", "rm", "-f", name], check=False)
+        if inspect_container(name) is not None:
+            raise RuntimeError("generic cleanup failed; GPU reservation retained")
+        helper_workload_command("workload-set-failed", spec["id"])
+        if gpu_mode:
+            helper_workload_command("workload-release-gpus", spec["id"])
+        raise
+    return {"ok": True, "status": "running", "container": name, "existing": False}
+
+
+def generic_workload_status(spec):
+    generic_validate(spec)
+    name = generic_container_name(spec)
+    info = inspect_container(name)
+    if info is None:
+        return {"ok": True, "status": "stopped", "container": name,
+                "database_status": spec["status"]}
+    generic_container_validate(info, spec)
+    return {"ok": True, "status": "running" if info["State"]["Running"] else "stopped",
+            "container": name, "database_status": spec["status"]}
+
+
+def generic_workload_stop(spec):
+    generic_validate(spec)
+    name = generic_container_name(spec)
+    info = inspect_container(name)
+    if info is not None:
+        generic_container_validate(info, spec)
+    if info is not None:
+        helper_workload_command("workload-set-stopping", spec["id"])
+        try:
+            if info["State"]["Running"]:
+                run(["docker", "stop", "--time", "20", name], timeout=40)
+            run(["docker", "rm", name])
+        except Exception:
+            helper_workload_command("workload-set-failed", spec["id"])
+            raise
+    if inspect_container(name) is not None:
+        raise RuntimeError("generic container still exists; GPU reservation retained")
+    helper_workload_command("workload-set-stopped", spec["id"])
+    if spec.get("allocated_gpus"):
+        helper_workload_command("workload-release-gpus", spec["id"])
+    return {"ok": True, "status": "stopped", "existing": info is not None}
+
+
+def reconcile_generic_gpu(spec, info):
+    workload_id = spec["id"]
+    allocated = spec.get("allocated_gpus") or []
+    running = info is not None and info["State"]["Running"]
+    if running:
+        try:
+            generic_validate(spec, start=True)
+            generic_container_validate_gpus(info, spec)
+        except (ValueError, RuntimeError):
+            generic_workload_stop(spec)
+            return 1
+        if spec["status"] != "running":
+            helper_workload_command("workload-set-running", workload_id)
+            return 1
+        return 0
+    if allocated or spec["status"] in ("running", "starting", "stopping"):
+        if info is not None:
+            run(["docker", "rm", generic_container_name(spec)])
+        if inspect_container(generic_container_name(spec)) is not None:
+            raise RuntimeError("generic container still exists; GPU reservation retained")
+        if spec["status"] not in ("stopped", "failed"):
+            helper_workload_command("workload-set-stopped", workload_id)
+        if allocated:
+            helper_workload_command("workload-release-gpus", workload_id)
+        return 1
+    return 0
+
+
 def workload_start(request):
     workload_id = positive_int(request.get("workload_id"), "workload_id")
     with WORKLOAD_LOCK:
         spec = load_workload(workload_id)
         if spec.get("application_code") == "comfyui":
             return comfyui_workload_start(spec)
+        if is_generic_workload(spec):
+            return generic_workload_start(spec)
         user_id, connector_id, uid, gid, username = validated_salamander_spec(
             spec, start=True
         )
@@ -2477,6 +2801,8 @@ def workload_status(request):
     spec = load_workload(workload_id)
     if spec.get("application_code") == "comfyui":
         return comfyui_workload_status(spec)
+    if is_generic_workload(spec):
+        return generic_workload_status(spec)
     validated_salamander_spec(spec)
     name = salamander_container_name(spec)
     info = inspect_container(name)
@@ -2495,6 +2821,8 @@ def workload_stop(request):
         spec = load_workload(workload_id)
         if spec.get("application_code") == "comfyui":
             return comfyui_workload_stop(spec)
+        if is_generic_workload(spec):
+            return generic_workload_stop(spec)
         validated_salamander_spec(spec)
         name = salamander_container_name(spec)
         info = inspect_container(name)
@@ -2617,6 +2945,10 @@ def workload_reconcile_once():
                     validated_comfyui_spec(spec)
                     name = comfyui_container_name(spec)
                     validate = comfyui_container_validate
+                elif is_generic_workload(spec):
+                    generic_validate(spec)
+                    name = generic_container_name(spec)
+                    validate = generic_container_validate
                 else:
                     raise RuntimeError("unmanaged application")
 
@@ -2639,6 +2971,9 @@ def workload_reconcile_once():
 
                 if app == "comfyui" and spec.get("mode") == "gpu":
                     changed += reconcile_comfyui_gpu(spec, info)
+                    continue
+                if is_generic_workload(spec) and spec.get("mode") == "gpu":
+                    changed += reconcile_generic_gpu(spec, info)
                     continue
 
                 db_status = spec.get("status")
@@ -2745,6 +3080,14 @@ class AgentHandler(socketserver.StreamRequestHandler):
 
             if operation == "cpu_inventory_scan":
                 self.send(cpu_inventory_scan())
+                return
+
+            if operation == "admin_invokeai_test":
+                from admin_invokeai_runtime import perform
+                action = request.get("action")
+                if action not in ("start", "stop", "status"):
+                    raise ValueError("unsupported admin InvokeAI action")
+                self.send(perform(action))
                 return
 
             if operation == "workload_start":

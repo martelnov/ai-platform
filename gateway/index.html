@@ -400,6 +400,11 @@ body.gpu-expanded .services {
 @media (prefers-reduced-motion: reduce) {
     .app-spinner { animation: none; }
 }
+
+.model-search { margin: 1.5rem 0; padding: 1.1rem; border: 1px solid #d9e2ed; border-radius: 10px; }
+.model-search input { width: min(100%, 560px); box-sizing: border-box; padding: .55rem; font: inherit; }
+.model-search button { padding: .55rem .8rem; cursor: pointer; }
+.model-result { white-space: pre-wrap; overflow-wrap: anywhere; margin-top: .8rem; }
 </style>
 
 </head>
@@ -418,6 +423,14 @@ body.gpu-expanded .services {
     Konektor:
     <span id="connector">–</span>
 </p>
+
+<section class="model-search" aria-labelledby="model-heading">
+    <h2 id="model-heading">Modely – vyhledat podle hashe</h2>
+    <p>Vlož SHA-256, AutoV1/V2/V3, BLAKE3 nebo CRC32 z Civitai.</p>
+    <div><input id="model-hash" type="text" spellcheck="false" maxlength="64" placeholder="Hash modelu" aria-label="Hash modelu">
+    <button id="model-search" type="button">Vyhledat</button></div>
+    <div id="model-result" class="model-result" role="status" aria-live="polite"></div>
+</section>
 
 <h2>Služby</h2>
 
@@ -546,6 +559,51 @@ body.gpu-expanded .services {
     </div>
 </section>
 
+<script>
+(function () {
+    const input = document.getElementById('model-hash');
+    const button = document.getElementById('model-search');
+    const output = document.getElementById('model-result');
+    async function lookup() {
+        const hash = input.value.trim();
+        if (!/^(?:[a-f0-9]{8}|[a-f0-9]{10}|[a-f0-9]{12}|[a-f0-9]{64})$/i.test(hash)) {
+            output.textContent = 'Zadej platný hash Civitai (8, 10, 12 nebo 64 hexadecimálních znaků).';
+            return;
+        }
+        button.disabled = true;
+        output.textContent = 'Vyhledávám…';
+        try {
+            const response = await fetch('/api/models/lookup?hash=' + encodeURIComponent(hash), {cache: 'no-store'});
+            const data = await response.json();
+            if (!response.ok) throw new Error(data.detail || 'Vyhledávání selhalo');
+            if (data.status === 'not_found') {
+                output.textContent = 'Model nenalezen v místní evidenci ani na Civitai.';
+                return;
+            }
+            const lines = [];
+            if (data.civitai) {
+                lines.push('Civitai: ' + [data.civitai.model, data.civitai.version, data.civitai.filename].filter(Boolean).join(' / '));
+                lines.push('Odkaz: ' + data.civitai.url);
+            }
+            if (data.found) {
+                lines.push('Model je na serveru.');
+                for (const file of data.files) lines.push((file.scope === 'common' ? 'Společný: ' : 'Můj: ') + file.path);
+                if (data.elsewhere) lines.push('Další kopie existuje v soukromé knihovně jiného uživatele.');
+                if (data.elsewhere && !data.files.length) lines.push('Zpřístupnění přes common připravujeme.');
+            } else {
+                lines.push('Model na serveru není evidován. Stáhni jej přes CivitaiManager.');
+            }
+            output.textContent = lines.join('\n');
+        } catch (error) {
+            output.textContent = 'Chyba: ' + error.message;
+        } finally {
+            button.disabled = false;
+        }
+    }
+    button.addEventListener('click', lookup);
+    input.addEventListener('keydown', event => { if (event.key === 'Enter') lookup(); });
+})();
+</script>
 <script>
 fetch('/api/me', {cache: 'no-store'})
     .then(response => {

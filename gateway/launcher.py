@@ -135,6 +135,27 @@ class Handler(BaseHTTPRequestHandler):
                                 "application/json")
         return self.respond(status, result, "application/json")
 
+    def model_lookup_request(self, value):
+        request = Request(
+            API_URL + "/v1/models/lookup?" + urlencode({"hash": value}),
+            headers={
+                "X-AI-Connector-ID": PROVIDER_ID,
+                "X-AI-Connector-Auth": AUTH_TOKEN,
+                "Accept": "application/json",
+            },
+        )
+        try:
+            with urlopen(request, timeout=15) as upstream:
+                status, result = upstream.status, upstream.read(65537)
+        except HTTPError as exc:
+            status, result = exc.code, exc.read(65537)
+        except (URLError, TimeoutError, OSError) as exc:
+            self.log_error("Model lookup unavailable: %s", exc)
+            return self.respond(503, b'{"detail":"Gateway unavailable"}', "application/json")
+        if len(result) > 65536:
+            return self.respond(502, b'{"detail":"Response too large"}', "application/json")
+        return self.respond(status, result, "application/json")
+
     def do_DELETE(self):
         # Never forward browser-controlled paths or arbitrary reservation IDs.
         match = re.fullmatch(r"/api/reservations/([1-9][0-9]{0,18})", self.path)
@@ -212,6 +233,21 @@ class Handler(BaseHTTPRequestHandler):
                 INDEX.read_bytes(),
                 "text/html; charset=utf-8"
             )
+
+        if path == "/api/models/lookup":
+            parts = self.path.split("?", 1)
+            if len(parts) != 2 or len(parts[1]) > 128:
+                return self.respond(400, b'{"detail":"Invalid hash"}', "application/json")
+            try:
+                params = parse_qs(parts[1], strict_parsing=True, max_num_fields=1)
+            except ValueError:
+                params = {}
+            if set(params) != {"hash"} or len(params["hash"]) != 1:
+                return self.respond(400, b'{"detail":"Invalid hash"}', "application/json")
+            value = params["hash"][0].strip()
+            if not re.fullmatch(r"(?:[0-9a-f]{8}|[0-9a-f]{10}|[0-9a-f]{12}|[0-9a-f]{64})", value, re.I):
+                return self.respond(400, b'{"detail":"Invalid hash"}', "application/json")
+            return self.model_lookup_request(value)
 
         if self.path == "/api/reservations":
             return self.reservation_gateway_request()

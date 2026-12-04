@@ -1,20 +1,14 @@
-FROM golang:1.25-bookworm AS build
+FROM python:3.12-alpine
 
-WORKDIR /src
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
 
-COPY main.go .
+WORKDIR /app
 
-RUN CGO_ENABLED=0 GOOS=linux go build \
-    -trimpath \
-    -ldflags="-s -w" \
-    -o /gateway \
-    main.go
-
-
-FROM scratch
-
-COPY --from=build /gateway /gateway
+COPY --chown=65532:65532 launcher.py index.html ./
 
 USER 65532:65532
 
-ENTRYPOINT ["/gateway"]
+EXPOSE 8080
+
+CMD ["python3", "-u", "/app/launcher.py"]

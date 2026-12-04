@@ -17,6 +17,7 @@ from psycopg.types.json import Jsonb
 
 from app.db import db_connect
 from app.gpu_admin import make_gpu_admin_router
+from app.app_admin import make_app_admin_router
 from app.cpu_admin import make_cpu_admin_router
 from app.quota_admin import parse_quota_limits, quota_form_values, quota_matches
 
@@ -353,6 +354,7 @@ app.include_router(make_gpu_admin_router(
     db_connect, require_admin, host_agent_request, templates, csrf_token
 ))
 
+app.include_router(make_app_admin_router(db_connect, require_admin, templates, host_agent_request))
 app.include_router(make_cpu_admin_router(
     db_connect, require_admin, host_agent_request, templates, csrf_token
 ))

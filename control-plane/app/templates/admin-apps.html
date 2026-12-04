@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="cs"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Platform – Aplikace</title>
+<style>
+body{font-family:system-ui,sans-serif;max-width:1100px;margin:35px auto;padding:0 20px}
+.admin-nav{display:flex;gap:18px;flex-wrap:wrap;margin-bottom:25px}
+section{border:1px solid #ccc;padding:16px;margin:20px 0;border-radius:6px}
+table{width:100%;border-collapse:collapse}th,td{text-align:left;padding:7px;border-bottom:1px solid #ddd}
+code{overflow-wrap:anywhere}.muted{color:#666}.disabled{color:#a52a2a}
+</style></head><body>
+<h1>Administrace – Aplikace</h1>
+{% include "_admin_nav.html" %}
+<p>Přihlášen: {{ identity.name or identity.login }}. Kontrola konfigurace je pouze statická; publikování vyžaduje samostatné ověření runtime a prvního spuštění.</p>
+{% for app in apps %}
+<section>
+<h2>{{ app.name }} <small><code>({{ app.code }})</code></small></h2>
+<p><strong>Stav:</strong> {% if app.enabled %}Povolena{% else %}<span class="disabled">Zakázána</span>{% endif %};
+<strong>workloadů:</strong> {{ app.workload_count }}</p>
+<p><strong>Kontrola konfigurace:</strong> {% if app.preflight_errors %}<span class="disabled">{{ app.preflight_errors | join(' ') }}</span>{% else %}Bez nalezených problémů (runtime neověřen){% endif %} · <a href="/admin/apps/{{ app.id }}/preflight">JSON kontrola</a></p>
+{% if app.code == 'invokeai' %}
+<p><strong>Administrační test:</strong>
+{% if test_status %}{{ test_status.status }}{% if test_status.error %} – {{ test_status.error }}{% endif %}{% else %}neznámý{% endif %}
+{% if test_status and test_status.url %} · <a href="{{ test_status.url }}" target="_blank" rel="noopener noreferrer">Otevřít InvokeAI</a>{% endif %}</p>
+<form action="/admin/apps/{{ app.id }}/test/start" method="post" style="display:inline">
+  <button type="submit" {% if app.enabled or app.preflight_errors or (test_status and test_status.status == 'running') %}disabled{% endif %}>Spustit testovací instanci</button>
+</form>
+<form action="/admin/apps/{{ app.id }}/test/stop" method="post" style="display:inline">
+  <button type="submit" {% if not test_status or test_status.status != 'running' %}disabled{% endif %}>Zastavit</button>
+</form>
+<p class="muted">Testovací data: oddělené od všech uživatelů; CPU režim bez GPU. Port 9090 na Tailscale IP hostitele.</p>
+{% endif %}
+{% if app.code == 'invokeai' and not app.enabled and not app.preflight_errors %}
+<form action="/admin/apps/{{ app.id }}/publish" method="post">
+  <p><strong>Publikování:</strong> Před potvrzením musí být ověřen běh administrační instance
+  a nový neprivilegovaný runtime nasazen na hostiteli. Publikování vytvoří uživatelům
+  zastavené workloady (Docker se nespouští automaticky).</p>
+  <label>Potvrď přesným textem <code>PUBLISH {{ app.code }}</code>:
+  <input type="text" name="confirmation" autocomplete="off" required></label>
+  <button type="submit">Publikovat všem uživatelům</button>
+</form>
+{% endif %}
+<p><strong>Image:</strong> <code>{{ app.image }}</code> &nbsp; <strong>Porty:</strong> <code>{{ app.ports }}</code></p>
+<table><thead><tr><th>Profil</th><th>CPU</th><th>RAM</th><th>GPU</th><th>Rezervace</th><th>Výchozí</th><th>Aktivní</th></tr></thead><tbody>
+{% for p in app.profiles %}
+<tr><td>{{ p.name }}</td><td>{{ p.cpu if p.cpu is not none else '–' }}</td>
+<td>{{ p.memory_human }}</td>
+<td>{{ p.gpu_min }}–{{ p.gpu_max }}</td><td>{{ 'ano' if p.reservation else 'ne' }}</td>
+<td>{{ 'ano' if p.default else 'ne' }}</td><td>{{ 'ano' if p.enabled else 'ne' }}</td></tr>
+{% endfor %}
+</tbody></table>
+</section>
+{% else %}<p>Žádné aplikace nejsou zaregistrovány.</p>{% endfor %}
+</body></html>

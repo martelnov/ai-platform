@@ -1,0 +1,11 @@
+[Unit]
+Description=Daily HTTPS certificate renewal check for AI Platform admin InvokeAI
+
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=30min
+Unit=ai-platform-invokeai-admin-tls.service
+
+[Install]
+WantedBy=timers.target

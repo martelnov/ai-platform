@@ -1,0 +1,8 @@
+[Unit]
+Description=Renew Tailscale HTTPS certificate for AI Platform admin InvokeAI
+Wants=network-online.target
+After=network-online.target docker.service tailscaled.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /usr/local/lib/ai-platform/admin_invokeai_runtime.py renew-tls

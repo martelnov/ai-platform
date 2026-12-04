@@ -52,6 +52,15 @@ def host_agent_request(payload, timeout=120):
     return json.loads(data.decode("utf-8"))
 
 
+@app.get("/v1/models/lookup")
+def gateway_model_lookup(request: Request, hash: str):
+    from app.model_lookup import lookup_model
+
+    with db_connect() as conn:
+        identity = resolve_connector_identity(conn, request)
+        return lookup_model(conn, hash, identity["user"]["username"])
+
+
 @app.get("/health")
 def health():
     return {
