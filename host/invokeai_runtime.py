@@ -85,7 +85,7 @@ def ensure_invokeai_single_user(workspace, uid, gid):
         try:
             os.fchown(fd, uid, gid)
             with os.fdopen(fd, "w", encoding="utf-8") as fp:
-                fp.write("multiuser: false\n")
+                fp.write("schema_version: 4.0.3\nmultiuser: false\n")
                 fp.flush()
                 os.fsync(fp.fileno())
         except BaseException:
@@ -109,9 +109,19 @@ def _sync_container_models(container_name, module_source):
     """
     bootstrap = (
         'import pathlib, sys, time, urllib.request\n'
+        'import socket\n'
         'dns = pathlib.Path("/run/ai-platform/comfyui-tls/hostname").read_text(encoding="ascii").strip()\n'
         'if not __import__("re").fullmatch(r"(?:[a-z0-9-]+\\.){2,}ts\\.net", dns):\n'
         '    raise RuntimeError("invalid Tailscale TLS hostname")\n'
+        # Resolve the connector DNS name to loopback inside the shared network
+        # namespace. Keep the DNS hostname in the URL so urllib retains it for
+        # TLS SNI, certificate verification, and the HTTP Host header.
+        'original_getaddrinfo = socket.getaddrinfo\n'
+        'def local_resolver(host, port, *args, **kwargs):\n'
+        '    if host == dns:\n'
+        '        host = "127.0.0.1"\n'
+        '    return original_getaddrinfo(host, port, *args, **kwargs)\n'
+        'socket.getaddrinfo = local_resolver\n'
         'url = "https://" + dns + ":9090"\n'
         'sys.argv = ["-", "--url", url]\n'
         'for attempt in range(90):\n'

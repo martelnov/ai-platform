@@ -19,7 +19,10 @@ class IntegrationTests(unittest.TestCase):
                 uid = os.getuid()
                 gid = os.getgid()
                 mod.ensure_invokeai_single_user(d, uid, gid)
-                self.assertEqual((Path(d) / 'invokeai.yaml').read_text(), 'multiuser: false\n')
+                self.assertEqual(
+                    (Path(d) / 'invokeai.yaml').read_text(),
+                    'schema_version: 4.0.3\nmultiuser: false\n'
+                )
                 mod.ensure_invokeai_single_user(d, uid, gid)
 
     def test_existing_multiuser_true_is_rejected(self):

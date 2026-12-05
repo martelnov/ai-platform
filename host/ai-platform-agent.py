@@ -2678,20 +2678,75 @@ def generic_workload_start(spec):
     return {"ok": True, "status": "running", "container": name, "existing": False}
 
 
+
+def workload_http_ready(spec):
+    """Probe the primary published HTTP(S) service through its connector DNS.
+
+    This is a direct client request, not an HTTP reverse proxy. TLS peer and
+    hostname validation remain enabled. Failure means not ready.
+    """
+    import http.client
+    import re
+    import ssl
+
+    dns = spec.get("connector_dns_name")
+    if not isinstance(dns, str):
+        return False
+    dns = dns.lower().rstrip(".")
+    if len(dns) > 253 or not re.fullmatch(
+            r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.){2,}ts\.net", dns):
+        return False
+    cfg = spec.get("application_config")
+    if not isinstance(cfg, dict):
+        return False
+    services = cfg.get("services")
+    if not isinstance(services, list):
+        return False
+    visible = [s for s in services if isinstance(s, dict) and s.get("public") is True]
+    if not visible:
+        return False
+    primary = next((s for s in visible if s.get("primary") is True), visible[0])
+    scheme = primary.get("scheme")
+    port = primary.get("port")
+    path = primary.get("health_path", "/")
+    if (scheme not in ("http", "https") or type(port) is not int or
+            not 1 <= port <= 65535 or not isinstance(path, str) or
+            not path.startswith("/") or len(path) > 256 or
+            any(c in path for c in "\r\n\x00")):
+        return False
+    try:
+        if scheme == "https":
+            client = http.client.HTTPSConnection(
+                dns, port, timeout=2, context=ssl.create_default_context())
+        else:
+            client = http.client.HTTPConnection(dns, port, timeout=2)
+        try:
+            client.request("GET", path, headers={"Connection": "close"})
+            response = client.getresponse()
+            return 200 <= response.status < 400
+        finally:
+            client.close()
+    except (OSError, ssl.SSLError, http.client.HTTPException, ValueError):
+        return False
+
+
 def generic_workload_status(spec):
-    generic_validate(spec)
+    generic_validate(spec, require_allocation=False)
     name = generic_container_name(spec)
     info = inspect_container(name)
     if info is None:
         return {"ok": True, "status": "stopped", "container": name,
                 "database_status": spec["status"]}
     generic_container_validate(info, spec)
-    return {"ok": True, "status": "running" if info["State"]["Running"] else "stopped",
+    generic_container_validate_gpus(info, spec)
+    running = bool(info["State"]["Running"])
+    return {"ok": True, "status": "running" if running else "stopped",
+            "ready": running and workload_http_ready(spec),
             "container": name, "database_status": spec["status"]}
 
 
 def generic_workload_stop(spec):
-    generic_validate(spec)
+    generic_validate(spec, require_allocation=False)
     name = generic_container_name(spec)
     info = inspect_container(name)
     if info is not None:
@@ -2810,8 +2865,10 @@ def workload_status(request):
         return {"ok": True, "status": "stopped", "container": name,
                 "database_status": spec["status"]}
     validate_salamander_container(info, spec)
+    running = bool(info["State"]["Running"])
     return {"ok": True,
-            "status": "running" if info["State"]["Running"] else "stopped",
+            "status": "running" if running else "stopped",
+            "ready": running and workload_http_ready(spec),
             "container": name, "database_status": spec["status"]}
 
 

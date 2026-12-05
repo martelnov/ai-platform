@@ -103,6 +103,33 @@ class Handler(BaseHTTPRequestHandler):
                                 "application/json")
         return self.respond(status, result, "application/json")
 
+    def workload_gateway_request(self, suffix="", method="GET"):
+        """Proxy only the fixed workload API surface; identity stays server-side."""
+        if not re.fullmatch(r"(?:/[1-9][0-9]{0,18}(?:/(?:start|stop))?)?", suffix):
+            return self.respond(404, b"not found\n", "text/plain; charset=utf-8")
+        headers = {
+            "X-AI-Connector-ID": PROVIDER_ID,
+            "X-AI-Connector-Auth": AUTH_TOKEN,
+            "Accept": "application/json",
+        }
+        request = Request(
+            API_URL + "/v1/workloads" + suffix,
+            headers=headers,
+            method=method,
+            data=b"" if method == "POST" else None,
+        )
+        try:
+            with urlopen(request, timeout=125) as upstream:
+                status, result = upstream.status, upstream.read(65537)
+        except HTTPError as exc:
+            status, result = exc.code, exc.read(65537)
+        except (URLError, TimeoutError, OSError) as exc:
+            self.log_error("Workload Gateway unavailable: %s", exc)
+            return self.respond(503, b'{"error":"Gateway unavailable"}', "application/json")
+        if len(result) > 65536:
+            return self.respond(502, b'{"error":"Gateway response too large"}', "application/json")
+        return self.respond(status, result, "application/json")
+
     def reservation_gateway_request(self, suffix="", method="GET", *,
                                     query="", body=None):
         """Proxy an allowlisted reservation operation as this connector."""
@@ -199,6 +226,15 @@ class Handler(BaseHTTPRequestHandler):
             return self.reservation_gateway_request(method="POST", body=body)
 
         path = self.path.split("?", 1)[0]
+        workload_match = re.fullmatch(r"/api/workloads/([1-9][0-9]{0,18})/(start|stop)", path)
+        if workload_match:
+            operation = workload_match.group(2)
+            if (self.headers.get("X-AI-Platform-Action") != operation
+                    or self.headers.get("Content-Length", "0") != "0"
+                    or self.headers.get("Transfer-Encoding") is not None):
+                return self.respond(403, b'{"error":"Invalid request"}', "application/json")
+            return self.workload_gateway_request(
+                "/" + workload_match.group(1) + "/" + operation, method="POST")
         action = {
             "/api/salamander/start": ("start", "salamander"),
             "/api/salamander/stop": ("stop", "salamander"),
@@ -274,6 +310,12 @@ class Handler(BaseHTTPRequestHandler):
                 "ends_at": params["ends_at"][0],
             })
             return self.reservation_gateway_request(suffix, query=query)
+
+        if path == "/api/workloads":
+            return self.workload_gateway_request()
+        workload_match = re.fullmatch(r"/api/workloads/([1-9][0-9]{0,18})", path)
+        if workload_match:
+            return self.workload_gateway_request("/" + workload_match.group(1))
 
         if path == "/api/salamander":
             return self.salamander_gateway_request()

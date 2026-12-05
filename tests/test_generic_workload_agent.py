@@ -19,6 +19,7 @@ def gpu_spec():
     return {
         'id': 42, 'application_code': 'invokeai',
         'application_config': {'runtime': 'generic-docker-v1', 'kind': 'invokeai'},
+        'status': 'stopped',
         'host_name': 'ailab1', 'host_id': 3,
         'user_id': 5, 'connector_id': 10, 'uid': 20005, 'gid': 20005,
         'username': 'tester', 'image': 'ghcr.io/invoke-ai/invokeai:latest',
@@ -85,6 +86,25 @@ class GenericAgentTests(unittest.TestCase):
                                       'ai.platform.workload_id': '42'}}}
         with self.assertRaises(RuntimeError):
             agent.generic_container_validate(info, row)
+
+    def test_stopped_gpu_workload_status_without_allocation(self):
+        row = gpu_spec()
+        row["allocated_gpus"] = []
+        with patch.object(agent, "inspect_container", return_value=None):
+            result = agent.generic_workload_status(row)
+        self.assertEqual(result["status"], "stopped")
+
+    def test_stopped_gpu_workload_can_be_stopped_without_allocation(self):
+        row = gpu_spec()
+        row["allocated_gpus"] = []
+        with patch.object(agent, "inspect_container", return_value=None), \
+             patch.object(agent, "helper_workload_command") as helper:
+            result = agent.generic_workload_stop(row)
+        self.assertEqual(result["status"], "stopped")
+        self.assertIn("workload-set-stopped",
+                      [call.args[0] for call in helper.call_args_list])
+        self.assertNotIn("workload-release-gpus",
+                         [call.args[0] for call in helper.call_args_list])
 
     def test_no_gpu_release_if_container_remains(self):
         row = gpu_spec()

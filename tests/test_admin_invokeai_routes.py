@@ -14,7 +14,7 @@ IMAGE = ('ghcr.io/invoke-ai/invokeai@sha256:'
          'b89ffd9a955115dee528ef1511f21d5ba4ac3dd34c402c53db2437373310c3ab')
 
 
-def request(origin='http://testserver'):
+def request(origin='https://ailab1.tail05a1b5.ts.net'):
     headers = [] if origin is None else [(b'origin', origin.encode('ascii'))]
     return Request({'type': 'http', 'http_version': '1.1', 'method': 'POST',
                     'scheme': 'http', 'root_path': '', 'path': '/admin/apps/4/test/start',

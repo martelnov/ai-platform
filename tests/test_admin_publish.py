@@ -82,7 +82,7 @@ class PublishTests(unittest.TestCase):
             route.endpoint for route in router.routes
             if route.path == '/admin/apps/{app_id}/publish'
         )
-        self.headers = {'origin': 'http://testserver',
+        self.headers = {'origin': 'https://ailab1.tail05a1b5.ts.net',
                         'content-type': 'application/x-www-form-urlencoded'}
 
     def publish(self, confirmation, headers=None, app_id=4):

@@ -71,7 +71,7 @@ def docker_run_argv(*, container_name, image, connector_id, user_id,
         source, target, readonly = mount
         if (not isinstance(source, str) or not isinstance(target, str)
                 or not source.startswith('/') or not target.startswith('/')
-                or any(c in source + target for c in ':,\\n\\r')
+                or any(c in source + target for c in ':,\n\r')
                 or any(segment in ('', '.', '..') for segment in source[1:].split('/'))
                 or any(segment in ('', '.', '..') for segment in target[1:].split('/'))
                 or type(readonly) is not bool):

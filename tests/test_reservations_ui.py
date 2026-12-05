@@ -55,13 +55,15 @@ class ReservationCalendarPageTests(unittest.TestCase):
         self.assertIn('id="gpu-panel"', self.html)
         self.assertIn('aria-live="polite"', self.html)
 
-    def test_views_and_existing_salamander_controls(self):
+    def test_views_and_dynamic_workload_services(self):
         for view in ("day", "week", "month"):
             self.assertIn('data-gpu-view="' + view + '"', self.html)
-        for old in ("salamander-start", "salamander-open", "salamander-stop"):
-            self.assertIn('id="' + old + '"', self.html)
-        self.assertIn("changeSalamander('start')", self.js)
-        self.assertIn("changeSalamander('stop')", self.js)
+
+        self.assertIn("Array.isArray(item.services)", self.js)
+        self.assertIn("service.public === true", self.js)
+        self.assertIn("typeof service.url === 'string'", self.js)
+        self.assertIn("link.href = service.url", self.js)
+        self.assertNotIn("changeSalamander(", self.js)
 
     def test_only_fixed_reservation_apis_and_action_headers(self):
         for path in (
